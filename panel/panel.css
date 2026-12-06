@@ -1,0 +1,100 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 2px 0;
+  font-size: 12.5px;
+}
+
+.p-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.p-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.p-metrics {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.p-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.p-label {
+  font-size: 11px;
+  color: var(--magpie-muted, #888);
+}
+
+.p-num, .p-target {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.p-hint {
+  font-size: 11.5px;
+  color: var(--magpie-muted, #888);
+}
+
+.p-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.p-form input {
+  flex: 1 1 140px;
+  min-width: 110px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--magpie-line, rgba(128, 128, 128, 0.28));
+  font-size: 12px;
+}
+
+.p-form select {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--magpie-line, rgba(128, 128, 128, 0.28));
+  font-size: 12px;
+}
+
+.p-form button {
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.p-code {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre;
+  border: 1px solid var(--magpie-line, rgba(128, 128, 128, 0.22));
+}
+
+.p-msg {
+  font-size: 11.5px;
+  color: var(--magpie-accent, #6366f1);
+}

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Token Heatmap</title>
+  <script src="_magpie/bridge.js"></script>
+  <script src="boot.js" defer></script>
+  <style>
+    body {
+      margin: 0;
+      padding: 40px 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 60vh;
+      gap: 10px;
+      text-align: center;
+    }
+    .muted {
+      opacity: 0.72;
+      font-size: 13px;
+      max-width: 440px;
+    }
+  </style>
+</head>
+<body>
+  <strong id="title">正在连接 Token 热力图本地服务…</strong>
+  <p id="hint" class="muted">首次打开时 Magpie 会自动拉起插件宿主，通常只需 1–2 秒。</p>
+</body>
+</html>

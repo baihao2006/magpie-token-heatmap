@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GitHub Heatmap Sync</title>
+  <link rel="stylesheet" href="panel.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="panel.js" defer></script>
+</head>
+<body>
+  <div class="p-wrap">
+    <div class="p-top">
+      <div class="p-metrics">
+        <div class="p-stat">
+          <span class="p-label" id="lblTodayTokens">今日 Token</span>
+          <strong class="p-num" id="valTokens">-</strong>
+        </div>
+        <div class="p-stat">
+          <span class="p-label" id="lblTodayCalls">今日请求</span>
+          <strong class="p-num" id="valCalls">-</strong>
+        </div>
+        <div class="p-stat">
+          <span class="p-label" id="lblTarget">同步目标</span>
+          <strong class="p-target" id="valTarget">-</strong>
+        </div>
+      </div>
+      <span class="p-hint" id="sidebarHint">前往侧边栏「Token 热力图」预览与一键同步</span>
+    </div>
+
+    <div class="p-form">
+      <input id="inRepo" type="text" placeholder="owner/repo" autocomplete="off">
+      <input id="inBranch" type="text" placeholder="magpie-heatmap" autocomplete="off">
+      <select id="inPreset">
+        <option value="bento">Bento</option>
+        <option value="magpie">Magpie</option>
+      </select>
+      <button id="btnSave" type="button">保存</button>
+      <button id="btnCopy" type="button" hidden>复制 MD</button>
+    </div>
+
+    <pre id="snippet" class="p-code" hidden></pre>
+    <div id="msg" class="p-msg" hidden></div>
+  </div>
+</body>
+</html>
