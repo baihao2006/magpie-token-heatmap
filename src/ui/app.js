@@ -556,7 +556,7 @@
       if (data.ok) {
         showToast(data.skipped ? t().syncSkip : t().syncOk(data.commitSha || ""), "ok");
       } else {
-        showToast(data.error || "Sync failed", data.status === "degraded-skipped" ? "warn" : "err");
+        showToast(data.error || "Sync failed", data.syncStatus === "degraded-skipped" ? "warn" : "err");
       }
     } catch (err) {
       showToast(String(err.message || err), "err");

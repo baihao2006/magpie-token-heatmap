@@ -292,7 +292,7 @@ export async function startServiceServer(scheduler, opts = {}) {
             allowFallback: Boolean(payload.allowFallback),
           });
           const status = await scheduler.getStatus();
-          sendJson(res, result.ok ? 200 : 500, { ...result, status }, origin);
+          sendJson(res, result.ok ? 200 : 500, { ...result, syncStatus: result.status, status }, origin);
           return;
         }
       }
