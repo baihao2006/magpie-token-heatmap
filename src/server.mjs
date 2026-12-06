@@ -127,7 +127,8 @@ function tryListen(server, port) {
 }
 
 export async function startServiceServer(scheduler, opts = {}) {
-  const requestedPort = Number(opts.port) > 0 ? Number(opts.port) : DEFAULT_PORT;
+  const parsedPort = opts.port !== undefined && opts.port !== null ? Number(opts.port) : NaN;
+  const requestedPort = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : DEFAULT_PORT;
   const csrfToken = crypto.randomBytes(24).toString("base64url");
   const retries = typeof opts.retries === "number" ? opts.retries : 5;
   const retryDelayMs = typeof opts.retryDelayMs === "number" ? opts.retryDelayMs : 200;
