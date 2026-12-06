@@ -1,10 +1,13 @@
 <!doctype html>
+<!-- Magpie Token Heatmap sidebar UI: served on 127.0.0.1 (proxied by magpie web).
+     All URLs stay relative so reverse-proxy prefixes resolve cleanly.
+     POST endpoints use text/plain JSON with per-process _csrf to avoid opaque-origin preflights. -->
 <html lang="zh" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="hm-csrf" content="__HM_CSRF_TOKEN__">
-  <title>Magpie Token Heatmap</title>
+  <title>Token 热力图</title>
   <link rel="stylesheet" href="./app.css">
   <script src="./app.js" defer></script>
 </head>
@@ -12,228 +15,179 @@
   <div class="wrap">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-title">
-          <h1 data-i18n="appTitle">Token 热力图</h1>
-          <span id="statusBadge" class="badge badge-idle">加载中…</span>
-        </div>
-        <p id="statusSub" class="muted sub" data-i18n="appSub">将 Magpie 53 周用量热力图实时同步到 GitHub 主页</p>
+        <h1 data-i18n="appTitle">Token 热力图</h1>
+        <span id="statusText" class="status" hidden><i class="dot"></i><span id="statusLabel"></span></span>
       </div>
       <div class="actions">
-        <button id="uiLangBtn" class="btn btn-ghost" type="button" title="Switch UI language">EN</button>
-        <button id="uiThemeBtn" class="btn btn-ghost" type="button" title="Toggle page theme">☀</button>
-        <button id="refreshBtn" class="btn btn-secondary" type="button" data-i18n="refreshPreview">刷新预览</button>
-        <button id="syncBtn" class="btn btn-primary" type="button" data-i18n="syncNow">立即同步</button>
+        <button id="uiLangBtn" class="btn btn-ghost" type="button" aria-label="Language">EN</button>
+        <button id="uiThemeBtn" class="btn btn-ghost" type="button" aria-label="Theme">☀</button>
+        <button id="refreshBtn" class="btn btn-secondary" type="button" data-i18n="refresh">刷新</button>
+        <button id="syncBtn" class="btn btn-primary" type="button" data-i18n="sync">同步</button>
       </div>
     </header>
 
     <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
-    <section class="stats-row" id="statsRow" hidden>
-      <div class="stat-card">
-        <span class="stat-label" data-i18n="statTotalTokens">53 周总 Token</span>
-        <strong class="stat-val mono" id="statTokens">-</strong>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label" data-i18n="statActiveDays">活跃天数</span>
-        <strong class="stat-val mono" id="statActive">-</strong>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label" data-i18n="statPeak">单日峰值</span>
-        <strong class="stat-val mono" id="statPeak">-</strong>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label" data-i18n="statLastSync">最近同步</span>
-        <strong class="stat-val mono" id="statSync">-</strong>
-      </div>
-    </section>
-
     <section class="card">
       <div class="card-head">
-        <div>
-          <h2 data-i18n="previewTitle">实时预览</h2>
-          <p class="muted tiny" id="previewMeta">-</p>
+        <div class="seg" id="segTheme" role="group" aria-label="Theme">
+          <button type="button" data-val="both" class="on" data-i18n="viewBoth">双色</button>
+          <button type="button" data-val="dark" data-i18n="viewDark">暗</button>
+          <button type="button" data-val="light" data-i18n="viewLight">亮</button>
         </div>
-        <div class="toolbar">
-          <div class="seg" id="segTheme" role="group" aria-label="Theme preview">
-            <button type="button" data-val="both" class="on" data-i18n="viewBoth">双主题</button>
-            <button type="button" data-val="dark" data-i18n="viewDark">暗色</button>
-            <button type="button" data-val="light" data-i18n="viewLight">亮色</button>
-          </div>
-          <div class="seg" id="segMetric" role="group" aria-label="Metric preview">
-            <button type="button" data-val="tokens" class="on">Token</button>
-            <button type="button" data-val="calls" data-i18n="metricCalls">请求</button>
-            <button type="button" data-val="cost" data-i18n="metricCost">费用</button>
-          </div>
+        <div class="seg" id="segMetric" role="group" aria-label="Metric">
+          <button type="button" data-val="tokens" class="on">Token</button>
+          <button type="button" data-val="calls" data-i18n="metricCalls">请求</button>
+          <button type="button" data-val="cost" data-i18n="metricCost">费用</button>
         </div>
       </div>
-      <div class="preview-stack" id="previewStack">
+      <div class="preview-stack">
         <div class="preview-box preview-dark" id="previewDarkWrap">
-          <span class="preview-tag">DARK</span>
-          <img id="previewDark" alt="Dark heatmap preview" loading="eager">
+          <img id="previewDark" alt="Dark heatmap" loading="eager">
         </div>
         <div class="preview-box preview-light" id="previewLightWrap">
-          <span class="preview-tag">LIGHT</span>
-          <img id="previewLight" alt="Light heatmap preview" loading="eager">
+          <img id="previewLight" alt="Light heatmap" loading="eager">
         </div>
       </div>
     </section>
 
     <section class="card">
       <div class="card-head">
-        <div>
-          <h2 data-i18n="snippetTitle">GitHub README 引用代码</h2>
-          <p class="muted tiny" data-i18n="snippetHint">复制到你的 &lt;username&gt;/&lt;username&gt; 仓库 README.md 中即可自动适配明暗模式</p>
+        <h2 data-i18n="settingsTitle">设置</h2>
+        <button id="saveCfgBtn" class="btn btn-secondary" type="button" data-i18n="save">保存</button>
+      </div>
+
+      <div class="form-grid">
+        <div class="row-main">
+          <label class="field">
+            <span data-i18n="lblRepo">仓库</span>
+            <input id="fRepo" type="text" placeholder="owner/repo" autocomplete="off">
+          </label>
+          <label class="field">
+            <span data-i18n="lblBranch">分支</span>
+            <input id="fBranch" type="text" placeholder="magpie-heatmap" autocomplete="off">
+          </label>
+          <label class="field">
+            <span data-i18n="lblPreset">预设</span>
+            <select id="fPreset">
+              <option value="bento">Bento</option>
+              <option value="magpie">Magpie</option>
+            </select>
+          </label>
+          <label class="field">
+            <span data-i18n="lblLang">语言</span>
+            <select id="fLang">
+              <option value="zh">中文</option>
+              <option value="en">EN</option>
+            </select>
+          </label>
         </div>
-        <button id="copySnippetBtn" class="btn btn-secondary" type="button" data-i18n="copySnippet">复制代码</button>
+
+        <div id="branchWarn" class="alert" hidden></div>
+
+        <!-- PAT is stored exclusively in local secret.json (0600 on POSIX) and never echoed back.
+             Falls back to GITHUB_TOKEN / GH_TOKEN and then `gh auth token`. -->
+        <div class="field">
+          <div class="label-row">
+            <span>Token</span>
+            <span id="authState" class="quiet mono"></span>
+          </div>
+          <div class="inline-row">
+            <input id="fToken" type="password" placeholder="PAT" autocomplete="off">
+            <button id="saveTokenBtn" class="btn btn-secondary" type="button" data-i18n="save">保存</button>
+            <button id="clearTokenBtn" class="btn btn-ghost" type="button" data-i18n="clear">清除</button>
+          </div>
+        </div>
+
+        <div class="checks-inline">
+          <label class="check"><input id="fEnabled" type="checkbox"><span data-i18n="lblEnabled">自动同步</span></label>
+          <label class="check"><input id="fShowSummary" type="checkbox"><span data-i18n="lblSummary">摘要</span></label>
+          <label class="check"><input id="fShowUpdated" type="checkbox"><span data-i18n="lblUpdated">更新时间</span></label>
+          <label class="check"><input id="fShowLegend" type="checkbox"><span data-i18n="lblLegend">图例</span></label>
+        </div>
+
+        <details class="fold">
+          <summary data-i18n="advanced">高级</summary>
+          <div class="fold-body">
+            <div class="row-3">
+              <label class="field">
+                <span data-i18n="lblDir">目录</span>
+                <input id="fDir" type="text" placeholder="/" autocomplete="off">
+              </label>
+              <label class="field">
+                <span data-i18n="lblWeeks">周数</span>
+                <input id="fWeeks" type="number" min="4" max="104" value="53">
+              </label>
+              <label class="field">
+                <span data-i18n="lblTz">时区</span>
+                <input id="fTimezone" type="text" placeholder="local">
+              </label>
+            </div>
+
+            <div class="row-2">
+              <label class="field">
+                <span data-i18n="lblTitle">标题</span>
+                <input id="fTitle" type="text" maxlength="80">
+              </label>
+              <label class="field">
+                <span data-i18n="lblSubtitle">副标题</span>
+                <input id="fSubtitle" type="text" maxlength="120">
+              </label>
+            </div>
+
+            <div class="row-3">
+              <label class="field">
+                <span data-i18n="lblDebounce">防抖 (s)</span>
+                <input id="fDebounce" type="number" min="5" max="3600" value="120">
+              </label>
+              <label class="field">
+                <span data-i18n="lblMinInt">冷却 (m)</span>
+                <input id="fMinInt" type="number" min="1" max="1440" value="15">
+              </label>
+              <label class="field">
+                <span data-i18n="lblFallbackInt">轮询 (m)</span>
+                <input id="fFallbackInt" type="number" min="5" max="1440" value="60">
+              </label>
+            </div>
+
+            <label class="field">
+              <span data-i18n="lblBin">CLI 路径</span>
+              <input id="fMagpieBin" type="text">
+            </label>
+
+            <div class="checks-inline">
+              <span class="quiet" data-i18n="lblMetrics">导出</span>
+              <label class="check"><input id="mTokens" type="checkbox">Token</label>
+              <label class="check"><input id="mCalls" type="checkbox"><span data-i18n="metricCalls">请求</span></label>
+              <label class="check"><input id="mCost" type="checkbox"><span data-i18n="metricCost">费用</span></label>
+            </div>
+
+            <!-- forceOrphan keeps the target branch at a single commit via Git Data API.
+                 allowFallbackPublish overrides the safety gate for incomplete usage.jsonl fallback. -->
+            <div class="checks-inline">
+              <label class="check"><input id="fIncludeCache" type="checkbox"><span data-i18n="lblCache">含缓存</span></label>
+              <label class="check"><input id="fForceOrphan" type="checkbox"><span data-i18n="lblForceOrphan">孤儿分支</span></label>
+              <label class="check"><input id="fWriteReadme" type="checkbox"><span data-i18n="lblWriteReadme">分支 README</span></label>
+              <label class="check"><input id="fSyncOnStart" type="checkbox"><span data-i18n="lblSyncStart">启动同步</span></label>
+              <label class="check"><input id="fAllowFallback" type="checkbox"><span data-i18n="lblFallback">允许降级</span></label>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="card" id="snippetCard">
+      <div class="card-head">
+        <h2>README</h2>
+        <button id="copySnippetBtn" class="btn btn-secondary" type="button" data-i18n="copy">复制</button>
       </div>
       <pre id="snippetCode" class="code-box mono"></pre>
     </section>
 
-    <div class="grid-2">
-      <section class="card">
-        <div class="card-head">
-          <h2 data-i18n="targetTitle">GitHub 推送目标与鉴权</h2>
-          <span id="authBadge" class="badge badge-muted">-</span>
-        </div>
-
-        <div class="form-grid">
-          <label class="field">
-            <span data-i18n="lblRepo">目标仓库 (owner/repo)</span>
-            <input id="fRepo" type="text" placeholder="username/username" autocomplete="off">
-          </label>
-          <div class="row-2">
-            <label class="field">
-              <span data-i18n="lblBranch">数据分支</span>
-              <input id="fBranch" type="text" placeholder="magpie-heatmap" autocomplete="off">
-            </label>
-            <label class="field">
-              <span data-i18n="lblDir">子目录（可选）</span>
-              <input id="fDir" type="text" placeholder="留空表示分支根目录" autocomplete="off">
-            </label>
-          </div>
-
-          <div id="branchWarn" class="alert alert-warn" hidden></div>
-
-          <label class="check">
-            <input id="fEnabled" type="checkbox">
-            <span data-i18n="lblEnabled">启用后台自动同步（随请求防抖 + 定时兜底）</span>
-          </label>
-          <label class="check">
-            <input id="fForceOrphan" type="checkbox">
-            <span data-i18n="lblForceOrphan">单 Commit 孤儿分支模式（推荐，分支体积永不膨胀）</span>
-          </label>
-          <label class="check">
-            <input id="fWriteReadme" type="checkbox">
-            <span data-i18n="lblWriteReadme">在数据分支生成说明 README.md</span>
-          </label>
-
-          <hr class="sep">
-
-          <div class="field">
-            <span data-i18n="lblPat">GitHub Fine-grained PAT（仅需目标仓库 Contents: Write）</span>
-            <div class="inline-row">
-              <input id="fToken" type="password" placeholder="留空则自动复用 GITHUB_TOKEN 或 gh auth token" autocomplete="off">
-              <button id="saveTokenBtn" class="btn btn-secondary" type="button" data-i18n="savePat">保存</button>
-              <button id="clearTokenBtn" class="btn btn-ghost" type="button" data-i18n="clearPat">清除</button>
-            </div>
-            <p class="muted tiny" data-i18n="patHint">密钥仅保存在本机 secret.json，永不提交到仓库，也不会明文回显。</p>
-          </div>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2 data-i18n="styleTitle">卡片样式与同步节奏</h2>
-          <button id="saveCfgBtn" class="btn btn-primary" type="button" data-i18n="saveConfig">保存配置</button>
-        </div>
-
-        <div class="form-grid">
-          <div class="row-3">
-            <label class="field">
-              <span data-i18n="lblPreset">底色预设</span>
-              <select id="fPreset">
-                <option value="bento">Bento</option>
-                <option value="magpie">Magpie 原生</option>
-              </select>
-            </label>
-            <label class="field">
-              <span data-i18n="lblLang">卡片语言</span>
-              <select id="fLang">
-                <option value="zh">中文 (zh)</option>
-                <option value="en">English (en)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span data-i18n="lblWeeks">展示周数</span>
-              <input id="fWeeks" type="number" min="4" max="104" value="53">
-            </label>
-          </div>
-
-          <div class="row-2">
-            <label class="field">
-              <span data-i18n="lblTitle">自定义标题（可选）</span>
-              <input id="fTitle" type="text" maxlength="80" placeholder="默认按语言与预设自动生成">
-            </label>
-            <label class="field">
-              <span data-i18n="lblSubtitle">副标题（Magpie 预设）</span>
-              <input id="fSubtitle" type="text" maxlength="120" placeholder="默认：最近 53 周的每日用量">
-            </label>
-          </div>
-
-          <div class="field">
-            <span data-i18n="lblMetrics">导出维度（默认仅 Token，隐藏费用）</span>
-            <div class="chips">
-              <label class="chip"><input id="mTokens" type="checkbox"> Token</label>
-              <label class="chip"><input id="mCalls" type="checkbox"> <span data-i18n="metricCalls">请求</span></label>
-              <label class="chip"><input id="mCost" type="checkbox"> <span data-i18n="metricCost">费用 ($)</span></label>
-            </div>
-          </div>
-
-          <div class="checks-2">
-            <label class="check"><input id="fIncludeCache" type="checkbox"><span data-i18n="lblCache">计入缓存 Token</span></label>
-            <label class="check"><input id="fShowSummary" type="checkbox"><span data-i18n="lblSummary">显示摘要数字</span></label>
-            <label class="check"><input id="fShowUpdated" type="checkbox"><span data-i18n="lblUpdated">显示更新时间</span></label>
-            <label class="check"><input id="fShowLegend" type="checkbox"><span data-i18n="lblLegend">显示 少…多 图例</span></label>
-            <label class="check"><input id="fSyncOnStart" type="checkbox"><span data-i18n="lblSyncStart">启动时检查同步</span></label>
-            <label class="check"><input id="fAllowFallback" type="checkbox"><span data-i18n="lblFallback">允许降级推送</span></label>
-          </div>
-
-          <div class="row-3">
-            <label class="field">
-              <span data-i18n="lblDebounce">防抖 (秒)</span>
-              <input id="fDebounce" type="number" min="5" max="3600" value="120">
-            </label>
-            <label class="field">
-              <span data-i18n="lblMinInt">最短间隔 (分)</span>
-              <input id="fMinInt" type="number" min="1" max="1440" value="15">
-            </label>
-            <label class="field">
-              <span data-i18n="lblFallbackInt">兜底轮询 (分)</span>
-              <input id="fFallbackInt" type="number" min="5" max="1440" value="60">
-            </label>
-          </div>
-
-          <div class="row-2">
-            <label class="field">
-              <span data-i18n="lblTz">时区</span>
-              <input id="fTimezone" type="text" placeholder="local 或 Asia/Shanghai">
-            </label>
-            <label class="field">
-              <span data-i18n="lblBin">Magpie 路径（可选）</span>
-              <input id="fMagpieBin" type="text" placeholder="留空自动探测">
-            </label>
-          </div>
-        </div>
-      </section>
-    </div>
-
-    <section class="card">
-      <div class="card-head">
-        <h2 data-i18n="logsTitle">最近同步日志</h2>
-        <span class="muted tiny mono" id="statePathHint"></span>
-      </div>
+    <details class="card fold-card" id="logsFold">
+      <summary data-i18n="logs">日志</summary>
       <div id="logsList" class="logs mono"></div>
-    </section>
+    </details>
   </div>
 </body>
 </html>

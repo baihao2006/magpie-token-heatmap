@@ -67,9 +67,6 @@
           "ja": "GitHub ヒートマップ同期"
         }
       }
-    ],
-    "permissions": [
-      "usage:summary"
     ]
   }
 }

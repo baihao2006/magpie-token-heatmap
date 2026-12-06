@@ -1,4 +1,5 @@
 <!doctype html>
+<!-- Sandboxed bootstrap page: awaits magpie.ready and redirects to the loopback page service. -->
 <html lang="zh">
 <head>
   <meta charset="utf-8">
@@ -9,24 +10,16 @@
   <style>
     body {
       margin: 0;
-      padding: 40px 24px;
       display: flex;
-      flex-direction: column;
       align-items: center;
       justify-content: center;
       min-height: 60vh;
-      gap: 10px;
-      text-align: center;
-    }
-    .muted {
-      opacity: 0.72;
       font-size: 13px;
-      max-width: 440px;
+      opacity: 0.65;
     }
   </style>
 </head>
 <body>
-  <strong id="title">正在连接 Token 热力图本地服务…</strong>
-  <p id="hint" class="muted">首次打开时 Magpie 会自动拉起插件宿主，通常只需 1–2 秒。</p>
+  <span id="state">连接中…</span>
 </body>
 </html>

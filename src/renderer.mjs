@@ -1,4 +1,4 @@
-import { buildMarkdownSnippet, buildRawBaseUrl, normalizeDir } from "./config.mjs";
+import { buildMarkdownSnippet, normalizeDir } from "./config.mjs";
 
 export const CARD_WIDTH = 880;
 export const KNOWN_SVG_FILES = [
@@ -134,10 +134,10 @@ const I18N = {
     more: "多",
     activeDays: (n) => `${n} 天活跃`,
     peak: (v) => `峰值 ${v}`,
-    updated: (t) => `Magpie · 更新于 ${t}`,
-    brandOnly: "Powered by Magpie",
+    updated: (t) => t,
+    brandOnly: "",
     noData: "无用量",
-    levelWord: (lv) => (lv === 0 ? "无用量" : `活跃度 L${lv}`),
+    levelWord: (lv) => (lv === 0 ? "无用量" : `L${lv}`),
     unitTokens: "tokens",
     unitCalls: "次请求",
   },
@@ -160,8 +160,8 @@ const I18N = {
     more: "More",
     activeDays: (n) => `${n} active days`,
     peak: (v) => `Peak ${v}`,
-    updated: (t) => `Magpie · Updated ${t}`,
-    brandOnly: "Powered by Magpie",
+    updated: (t) => t,
+    brandOnly: "",
     noData: "No usage",
     levelWord: (lv) => (lv === 0 ? "No activity" : `Level ${lv}`),
     unitTokens: "tokens",
@@ -362,26 +362,20 @@ export function renderHeatmapSvg(heatmap, opts = {}) {
   if (isBento) {
     const badgeX = fmt(33 + estimateTextWidth(titleText, 13.5) + 9);
     const summaryEl = showSummary
-      ? `  <text x="${rightEdge}" y="28.5" text-anchor="end" font-size="11" letter-spacing="-0.1">${buildSummaryTspans()}</text>`
-      : `  <rect x="${rightEdge - 56}" y="14.5" width="56" height="19" rx="6" fill="${p.pillBg}" stroke="${p.pillBorder}" stroke-width="1"/>
-  <text x="${rightEdge - 28}" y="27.5" text-anchor="middle" font-family="${FONT_SANS}" font-size="10.5" font-weight="600" fill="${p.textStrong}">${escapeXml(tr.metricLabel[metric])}</text>`;
+      ? `\n  <text x="${rightEdge}" y="28.5" text-anchor="end" font-size="11" letter-spacing="-0.1">${buildSummaryTspans()}</text>`
+      : "";
 
     headerSvg = `  <rect x="${padX}" y="16.5" width="3" height="14" rx="1.5" fill="${p.accent}"/>
   <text x="33" y="28.2" font-family="${FONT_SANS}" font-size="13.5" font-weight="700" fill="${p.textStrong}">${escapeXml(titleText)}</text>
-  <text x="${badgeX}" y="28" font-family="${FONT_MONO}" font-size="10.5" fill="${p.faint}">${weeks}W</text>
-${summaryEl}
+  <text x="${badgeX}" y="28" font-family="${FONT_MONO}" font-size="10.5" fill="${p.faint}">${weeks}W</text>${summaryEl}
   <line x1="${padX}" y1="${headerBottom}" x2="${rightEdge}" y2="${headerBottom}" stroke="${p.divider}" stroke-width="1"/>`;
   } else {
-    // Authentic Magpie card header: title + subtitle on left; subtle metric badge + optional summary on right
-    const badgeW = Math.max(46, Math.round(estimateTextWidth(tr.metricLabel[metric], 11) + 22));
-    const badgeX = rightEdge - badgeW;
+    // Magpie native card header without decorative non-interactive metric pill
     const summaryEl = showSummary
-      ? `  <text x="${badgeX - 14}" y="30.5" text-anchor="end" font-size="11" letter-spacing="-0.1">${buildSummaryTspans()}</text>\n`
+      ? `\n  <text x="${rightEdge}" y="30.5" text-anchor="end" font-size="11" letter-spacing="-0.1">${buildSummaryTspans()}</text>`
       : "";
     headerSvg = `  <text x="${padX}" y="25.5" font-family="${FONT_SANS}" font-size="13.5" font-weight="700" fill="${p.textStrong}">${escapeXml(titleText)}</text>
-  <text x="${padX}" y="41" font-family="${FONT_SANS}" font-size="11" fill="${p.muted}">${escapeXml(subtitleText)}</text>
-${summaryEl}  <rect x="${badgeX}" y="15.5" width="${badgeW}" height="22" rx="7" fill="${p.pillActiveBg}" stroke="${p.pillBorder}" stroke-width="1"/>
-  <text x="${fmt(badgeX + badgeW / 2)}" y="30" text-anchor="middle" font-family="${FONT_SANS}" font-size="11" font-weight="600" fill="${p.textStrong}">${escapeXml(tr.metricLabel[metric])}</text>`;
+  <text x="${padX}" y="41" font-family="${FONT_SANS}" font-size="11" fill="${p.muted}">${escapeXml(subtitleText)}</text>${summaryEl}`;
   }
 
   // Top hairline sheen for dark cards (matches Linear Bento cards)
@@ -430,12 +424,9 @@ ${summaryEl}  <rect x="${badgeX}" y="15.5" width="${badgeW}" height="22" rx="7" 
   let footerSvg = "";
   if (hasFooter) {
     const parts = [];
-    if (showUpdated) {
-      const updatedText = heatmap.updatedLabel
-        ? tr.updated(heatmap.updatedLabel)
-        : tr.brandOnly;
+    if (showUpdated && heatmap.updatedLabel) {
       parts.push(
-        `  <text x="${effectiveGridX}" y="${fmt(footerY)}" font-family="${FONT_MONO}" font-size="9.8" fill="${p.faint}">${escapeXml(updatedText)}</text>`
+        `  <text x="${effectiveGridX}" y="${fmt(footerY)}" font-family="${FONT_MONO}" font-size="9.8" fill="${p.faint}">${escapeXml(tr.updated(heatmap.updatedLabel))}</text>`
       );
     }
     if (showLegend) {
@@ -489,37 +480,26 @@ ${swatches}
 }
 
 export function renderBranchReadme(cfg, metrics, generatedAt) {
-  const snippetBlocks = metrics
+  const blocks = metrics
     .map((m) => {
-      const label = m === "tokens" ? "Token Usage" : m === "calls" ? "Request Count" : "Usage Cost";
-      const snippet = buildMarkdownSnippet(cfg, m);
-      const base = buildRawBaseUrl(cfg);
-      const fileBase = m === "tokens" ? "heatmap" : `heatmap-${m}`;
+      const fb = m === "tokens" ? "heatmap" : `heatmap-${m}`;
       return [
-        `### ${label}`,
-        "",
         `<picture>`,
-        `  <source media="(prefers-color-scheme: dark)" srcset="./${fileBase}-dark.svg">`,
-        `  <source media="(prefers-color-scheme: light)" srcset="./${fileBase}-light.svg">`,
-        `  <img alt="Magpie ${m} heatmap" src="./${fileBase}-dark.svg" width="98%">`,
+        `  <source media="(prefers-color-scheme: dark)" srcset="./${fb}-dark.svg">`,
+        `  <source media="(prefers-color-scheme: light)" srcset="./${fb}-light.svg">`,
+        `  <img alt="Magpie ${m} heatmap" src="./${fb}-dark.svg" width="98%">`,
         `</picture>`,
-        "",
-        "```html",
-        snippet || `<img src="${base}${fileBase}-dark.svg" alt="Magpie ${m} heatmap" width="98%">`,
-        "```",
       ].join("\n");
     })
     .join("\n\n");
 
+  const snippet = buildMarkdownSnippet(cfg, metrics[0] || "tokens");
   return [
-    "# Magpie Usage Heatmap Assets",
+    `<!-- Auto-generated by magpie-token-heatmap (${generatedAt}, preset=${cfg.preset}, weeks=${cfg.weeks}, lang=${cfg.lang}). -->`,
+    `# Magpie Heatmap`,
     "",
-    "> Auto-generated by [magpie-token-heatmap](https://github.com/baihao2006/magpie-token-heatmap). Do not edit manually; this branch is updated automatically.",
-    "",
-    `- Last synced: \`${generatedAt}\``,
-    `- Preset: \`${cfg.preset}\` · Weeks: \`${cfg.weeks}\` · Language: \`${cfg.lang}\``,
-    "",
-    snippetBlocks,
+    blocks,
+    ...(snippet ? ["", "```html", snippet, "```"] : []),
     "",
   ].join("\n");
 }
