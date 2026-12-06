@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   maskToken,
   normalizeDir,
@@ -18,10 +21,65 @@ export function resetGhTokenCache() {
   cachedGhToken = { value: "", expiresAt: 0 };
 }
 
-export function runGhAuthToken(timeoutMs = 5_000) {
+function isFileSafe(p) {
+  if (!p) return false;
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Locate the GitHub CLI binary even when GUI desktop apps launch with a minimal PATH.
+ */
+export function findGhBinary(env = process.env) {
+  const isWin = process.platform === "win32";
+  const pathEnv = env.PATH || env.Path || "";
+  const names = isWin ? ["gh.exe", "gh.cmd", "gh"] : ["gh"];
+
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const full = path.join(dir, name);
+      if (isFileSafe(full)) return full;
+    }
+  }
+
+  const home = os.homedir();
+  const common = isWin
+    ? [
+        path.join(env.ProgramFiles || "C:\\Program Files", "GitHub CLI", "gh.exe"),
+        path.join(env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "GitHub CLI", "gh.exe"),
+        path.join(env.LOCALAPPDATA || "", "Programs", "GitHub CLI", "gh.exe"),
+        path.join(home, "scoop", "shims", "gh.exe"),
+        "C:\\ProgramData\\chocolatey\\bin\\gh.exe",
+      ]
+    : process.platform === "darwin"
+      ? [
+          "/opt/homebrew/bin/gh",
+          "/usr/local/bin/gh",
+          "/usr/bin/gh",
+          path.join(home, ".local", "bin", "gh"),
+        ]
+      : [
+          "/usr/bin/gh",
+          "/usr/local/bin/gh",
+          "/home/linuxbrew/.linuxbrew/bin/gh",
+          path.join(home, ".local", "bin", "gh"),
+        ];
+
+  for (const full of common) {
+    if (isFileSafe(full)) return full;
+  }
+  return "gh";
+}
+
+export function runGhAuthToken(timeoutMs = 8_000) {
+  const bin = findGhBinary();
   return new Promise((resolve) => {
     execFile(
-      "gh",
+      bin,
       ["auth", "token"],
       { timeout: timeoutMs, windowsHide: true, encoding: "utf8" },
       (err, stdout) => {
