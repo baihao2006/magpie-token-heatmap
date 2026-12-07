@@ -45,32 +45,33 @@ Usage:
   magpie-token-heatmap <command> [options]
 
 Commands:
-  render       Render heatmap SVG(s) locally without pushing to GitHub
+  render       Render heatmap SVG(s) locally without pushing
   sync         Collect usage, render SVG(s), and push to GitHub branch
-  status       Show current config, auth status, last sync & recent logs
+  status       Show config, local Git auth status, last sync & recent logs
   config       Update saved configuration fields
-  snippet      Print copyable GitHub README <picture> Markdown snippet
-  set-token    Save a GitHub Fine-grained PAT to local secret.json
-  clear-token  Remove saved PAT (falls back to GITHUB_TOKEN / gh auth token)
+  snippet      Print copyable GitHub README <picture> snippet
+  set-token    (Optional) save a GitHub PAT override to local secret.json
+  clear-token  Remove saved PAT override (use local gh / git credentials)
   serve        Start the local preview & config UI server in foreground
   help         Show this help text
 
 Common flags:
-  --repo owner/repo      Target GitHub repository
-  --branch name          Target branch (default: magpie-heatmap)
-  --dir path             Optional subdirectory prefix on target branch
-  --preset bento|magpie  Card visual preset (default: bento)
-  --lang zh|en           Card language (default: zh)
-  --metrics list         Comma-separated metrics: tokens,calls,cost
-  --weeks N              Number of weeks (default: 53)
-  --out dir              Output directory for \`render\`
-  --force                Bypass hash dedup on \`sync\` (default for CLI sync: false unless --force)
-  --allow-fallback       Allow publishing degraded usage.jsonl fallback data
+  --repo owner/repo        Target GitHub repository
+  --branch name            Target branch (default: magpie-heatmap)
+  --dir path               Optional subdirectory prefix on target branch
+  --sync-mode daily|manual Auto sync once per day or manual only (default: daily)
+  --preset bento|magpie    Card visual preset (default: bento)
+  --lang zh|en             Card language (default: zh)
+  --metrics list           Comma-separated metrics: tokens,calls,cost
+  --weeks N                Number of weeks (default: 53)
+  --out dir                Output directory for \`render\`
+  --force                  Bypass hash dedup on \`sync\`
+  --allow-fallback         Allow publishing degraded usage.jsonl fallback
   --show-summary true|false
   --show-updated true|false
   --include-cache true|false
-  --json                 Output machine-readable JSON
-  --port N               Port for \`serve\` (default: 37419)
+  --json                   Output JSON
+  --port N                 Port for \`serve\` (default: 37419)
 `);
 }
 
@@ -88,6 +89,7 @@ function buildPatchFromFlags(flags) {
   if (typeof flags.repo === "string") patch.repo = flags.repo;
   if (typeof flags.branch === "string") patch.branch = flags.branch;
   if (typeof flags.dir === "string") patch.dir = flags.dir;
+  if (typeof flags["sync-mode"] === "string") patch.syncMode = flags["sync-mode"];
   if (typeof flags.preset === "string") patch.preset = flags.preset;
   if (typeof flags.lang === "string") patch.lang = flags.lang;
   if (typeof flags.title === "string") patch.title = flags.title;
@@ -96,9 +98,6 @@ function buildPatchFromFlags(flags) {
   if (typeof flags.timezone === "string") patch.timezone = flags.timezone;
   if (typeof flags["magpie-bin"] === "string") patch.magpieBin = flags["magpie-bin"];
   if (flags.weeks !== undefined) patch.weeks = Number(flags.weeks);
-  if (flags.debounce !== undefined) patch.debounceSeconds = Number(flags.debounce);
-  if (flags["min-interval"] !== undefined) patch.minIntervalMinutes = Number(flags["min-interval"]);
-  if (flags["fallback-interval"] !== undefined) patch.fallbackIntervalMinutes = Number(flags["fallback-interval"]);
   if (flags.port !== undefined) patch.port = Number(flags.port);
   const bMap = [
     ["show-summary", "showSummary"],
@@ -108,7 +107,6 @@ function buildPatchFromFlags(flags) {
     ["force-orphan", "forceOrphan"],
     ["allow-fallback", "allowFallbackPublish"],
     ["write-readme", "writeBranchReadme"],
-    ["enabled", "enabled"],
   ];
   for (const [fk, ck] of bMap) {
     const b = parseBoolFlag(flags[fk]);
@@ -120,7 +118,7 @@ function buildPatchFromFlags(flags) {
 async function readTokenFromStdin() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
   return new Promise((resolve) => {
-    rl.question("Paste GitHub Fine-grained PAT (Contents: Write): ", (ans) => {
+    rl.question("Paste GitHub PAT: ", (ans) => {
       rl.close();
       resolve(ans.trim());
     });
@@ -164,7 +162,7 @@ async function main() {
 
   if (cmd === "clear-token") {
     clearSavedToken(scheduler.paths());
-    console.log("Cleared saved PAT. Will fall back to GITHUB_TOKEN or `gh auth token`.");
+    console.log("Cleared saved PAT. Using local gh / git credentials.");
     return 0;
   }
 
@@ -190,6 +188,7 @@ async function main() {
     console.log(`Config dir : ${st.configDir}`);
     console.log(`State dir  : ${st.stateDir}`);
     console.log(`Target     : ${st.config.repo || "(not set)"}@${st.config.branch}${st.config.dir ? "/" + st.config.dir : ""}`);
+    console.log(`Sync mode  : ${st.config.syncMode}`);
     console.log(`Preset/Lang: ${st.config.preset} / ${st.config.lang} (${st.config.metrics.join(", ")})`);
     console.log(`Auth       : ${st.auth.configured ? `${st.auth.source} (${st.auth.hint})` : "none"}`);
     console.log(`Status     : ${st.state.lastStatus}${st.state.lastSyncAt ? ` (last synced ${st.state.lastSyncAt})` : ""}`);

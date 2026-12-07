@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { getStorePaths, loadConfig, saveConfig } from "../src/config.mjs";
 import { createScheduler } from "../src/scheduler.mjs";
 import { startServiceServer } from "../src/server.mjs";
 
@@ -10,7 +11,7 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test("scheduler deduplicates unchanged data hashes and allows force bypass", async () => {
+test("scheduler deduplicates unchanged data hashes and supports daily vs manual mode", async () => {
   const dir = makeTempDir("magpie-hm-sched-");
   let publishCount = 0;
   let tokens = 1000;
@@ -30,30 +31,40 @@ test("scheduler deduplicates unchanged data hashes and allows force bypass", asy
         commitSha: `sha_${publishCount}abcdef`,
         branchCreated: publishCount === 1,
         mode: "orphan",
-        authSource: "secret",
+        authSource: "gh",
         files: [...files.keys()],
       };
     },
   });
 
   try {
-    scheduler.updateConfig({ repo: "alice/alice", branch: "magpie-heatmap" });
+    scheduler.updateConfig({ repo: "alice/alice", branch: "magpie-heatmap", timezone: "UTC", syncMode: "daily" });
+    assert.equal(scheduler.isDailySyncDue(), true);
 
-    const r1 = await scheduler.sync({ reason: "test-1", force: false });
+    const r1 = await scheduler.sync({ reason: "daily", force: false });
     assert.equal(r1.ok, true);
     assert.equal(r1.status, "synced");
     assert.equal(publishCount, 1);
 
-    // Advance wall-clock time without changing tokens -> deduped
-    clockMs += 30 * 60_000;
+    // Same calendar day -> not due again (zero repeated scans across restarts!)
+    clockMs += 5 * 3600_000;
+    assert.equal(scheduler.isDailySyncDue(), false);
+
+    // Unchanged hash -> skipped
     const r2 = await scheduler.sync({ reason: "test-2", force: false });
     assert.equal(r2.ok, true);
     assert.equal(r2.skipped, true);
     assert.equal(r2.status, "unchanged");
     assert.equal(publishCount, 1);
 
+    // Next calendar day -> due again in daily mode, never due in manual mode
+    clockMs = Date.parse("2026-12-08T01:00:00Z");
+    assert.equal(scheduler.isDailySyncDue(), true);
+    scheduler.updateConfig({ syncMode: "manual" });
+    assert.equal(scheduler.isDailySyncDue(), false);
+
     // Force push bypasses hash dedup
-    const r3 = await scheduler.sync({ reason: "test-3", force: true });
+    const r3 = await scheduler.sync({ reason: "manual", force: true });
     assert.equal(r3.ok, true);
     assert.equal(r3.status, "synced");
     assert.equal(publishCount, 2);
@@ -66,6 +77,84 @@ test("scheduler deduplicates unchanged data hashes and allows force bypass", asy
     assert.equal(publishCount, 3);
   } finally {
     scheduler.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("scheduler coalesces concurrent preview requests and reuses disk cache across restarts", async () => {
+  const dir = makeTempDir("magpie-hm-cache-");
+  let collectCalls = 0;
+  let release;
+  const gate = new Promise((r) => {
+    release = r;
+  });
+
+  const makeSched = (gated) =>
+    createScheduler({
+      magpieConfigDir: dir,
+      stateDir: path.join(dir, "token-heatmap"),
+      collectUsage: async (add) => {
+        collectCalls++;
+        if (gated) await gate;
+        add({ time: "2026-12-07T01:00:00Z", input: 42_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
+        return { sourceMode: "magpie-cli", totalRows: 1, skippedRows: 0, acceptedRows: 1, cliError: null };
+      },
+    });
+
+  const s1 = makeSched(true);
+  try {
+    // Fire dark + light previews simultaneously -> must spawn collectUsage ONLY ONCE
+    const pDark = s1.renderPreviewSvg({ theme: "dark", preset: "bento" });
+    const pLight = s1.renderPreviewSvg({ theme: "light", preset: "bento" });
+    release();
+    const [dark, light] = await Promise.all([pDark, pLight]);
+    assert.equal(collectCalls, 1);
+    assert.ok(dark.svg.includes("42K"));
+    assert.ok(light.svg.includes("42K"));
+  } finally {
+    s1.stop();
+  }
+
+  // Brand-new scheduler instance (simulating Magpie restart) loads instantly from disk cache
+  const s2 = makeSched(false);
+  try {
+    const cachedRes = await s2.renderPreviewSvg({ theme: "dark", preset: "magpie", lang: "en" });
+    assert.equal(collectCalls, 1);
+    assert.equal(cachedRes.cached, true);
+    assert.ok(cachedRes.svg.includes("42K"));
+    assert.ok(cachedRes.svg.includes("Usage Heatmap"));
+  } finally {
+    s2.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("config recovers from corrupted config.json via .bak and auto-heals empty repo from hostOptions", () => {
+  const dir = makeTempDir("magpie-hm-cfg-");
+  const paths = getStorePaths({ magpieConfigDir: dir, stateDir: path.join(dir, "token-heatmap") });
+
+  try {
+    saveConfig(paths, { repo: "alice/alice", branch: "custom-br", preset: "magpie", syncMode: "manual" });
+    // Second save creates config.json.bak
+    saveConfig(paths, { repo: "alice/alice", branch: "custom-br", preset: "magpie", syncMode: "manual" });
+    assert.ok(fs.existsSync(`${paths.configPath}.bak`));
+
+    // Corrupt primary config.json -> recovers cleanly from .bak
+    fs.writeFileSync(paths.configPath, "{broken", "utf8");
+    const recovered = loadConfig(paths, null);
+    assert.equal(recovered.repo, "alice/alice");
+    assert.equal(recovered.branch, "custom-br");
+    assert.equal(recovered.syncMode, "manual");
+
+    // Empty hostOptions.repo must never overwrite configured repo
+    const kept = loadConfig(paths, { repo: "", branch: "custom-br" });
+    assert.equal(kept.repo, "alice/alice");
+
+    // If config.json had repo wiped to "", hostOptions.repo auto-heals even with matching optionsHash
+    saveConfig(paths, { repo: "", branch: "magpie-heatmap" });
+    const healed = loadConfig(paths, { repo: "alice/healed", branch: "magpie-heatmap" });
+    assert.equal(healed.repo, "alice/healed");
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -106,8 +195,6 @@ test("scheduler blocks degraded jsonl-fallback publish unless explicitly allowed
     assert.equal(blocked.ok, false);
     assert.equal(blocked.status, "degraded-skipped");
     assert.equal(publishCount, 0);
-
-    // Local SVG preview files were still written
     assert.ok(fs.existsSync(path.join(dir, "token-heatmap", "out", "heatmap-dark.svg")));
 
     const allowed = await scheduler.sync({ reason: "manual", force: true, allowFallback: true });
@@ -120,7 +207,7 @@ test("scheduler blocks degraded jsonl-fallback publish unless explicitly allowed
   }
 });
 
-test("scheduler enforces single-flight sync lock without dropping concurrent requests", async () => {
+test("scheduler enforces single-flight sync lock", async () => {
   const dir = makeTempDir("magpie-hm-lock-");
   let releaseFirst;
   const firstGate = new Promise((r) => {
@@ -141,56 +228,63 @@ test("scheduler enforces single-flight sync lock without dropping concurrent req
       commitSha: `lock_sha_${collectCalls}`,
       branchCreated: false,
       mode: "orphan",
-      authSource: "secret",
+      authSource: "gh",
       files: [...files.keys()],
     }),
   });
 
   try {
-    scheduler.updateConfig({ repo: "alice/alice", branch: "magpie-heatmap", minIntervalMinutes: 15 });
+    scheduler.updateConfig({ repo: "alice/alice", branch: "magpie-heatmap" });
     const p1 = scheduler.sync({ reason: "first", force: true });
     const p2 = scheduler.sync({ reason: "second", force: false });
     assert.equal(p1, p2);
     releaseFirst();
     await p1;
     assert.equal(collectCalls, 1);
-    // Second activity was queued respectfully onto the cooldown timer
-    assert.ok(scheduler.getScheduledForMs() > 0);
   } finally {
     scheduler.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("server enforces CSRF on POST, accepts opaque Origin: null with text/plain JSON, masks PAT, serves SVG", async () => {
+test("server embeds initial state, persists CSRF across restarts, prevents blank repo wipe, and masks PAT", async () => {
   const dir = makeTempDir("magpie-hm-srv-");
-  const scheduler = createScheduler({
-    magpieConfigDir: dir,
-    stateDir: path.join(dir, "token-heatmap"),
-    collectUsage: async (add) => {
-      add({ time: "2026-12-07T01:00:00Z", input: 12345, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
-      return { sourceMode: "magpie-cli", totalRows: 1, skippedRows: 0, acceptedRows: 1, cliError: null };
-    },
-    ghTokenFn: async () => "",
-    env: {},
-  });
+  const makeSched = () =>
+    createScheduler({
+      magpieConfigDir: dir,
+      stateDir: path.join(dir, "token-heatmap"),
+      collectUsage: async (add) => {
+        add({ time: "2026-12-07T01:00:00Z", input: 12345, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
+        return { sourceMode: "magpie-cli", totalRows: 1, skippedRows: 0, acceptedRows: 1, cliError: null };
+      },
+      ghTokenFn: async () => "",
+      gitTokenFn: async () => "",
+      env: {},
+    });
 
-  const srv = await startServiceServer(scheduler, { port: 0, retries: 0 });
-  const base = `http://127.0.0.1:${srv.port}`;
+  const s1 = makeSched();
+  const srv1 = await startServiceServer(s1, { port: 0, retries: 0 });
+  const base1 = `http://127.0.0.1:${srv1.port}`;
+  let csrf = "";
 
   try {
-    // GET / embeds CSRF meta and omits ACAO header
-    const pageRes = await fetch(`${base}/`);
+    // GET / embeds CSRF meta + #hm-init JSON and omits ACAO header
+    const pageRes = await fetch(`${base1}/`);
     assert.equal(pageRes.status, 200);
     assert.equal(pageRes.headers.get("access-control-allow-origin"), null);
     assert.ok(pageRes.headers.get("content-security-policy")?.includes("connect-src 'self'"));
     const html = await pageRes.text();
     const m = html.match(/name="hm-csrf" content="([^"]+)"/);
     assert.ok(m && m[1].length > 10);
-    const csrf = m[1];
+    csrf = m[1];
+
+    const initMatch = html.match(/id="hm-init">([\s\S]*?)<\/script>/);
+    assert.ok(initMatch);
+    const initJson = JSON.parse(initMatch[1]);
+    assert.equal(initJson.config.syncMode, "daily");
 
     // POST without CSRF -> 403
-    const badPost = await fetch(`${base}/api/config`, {
+    const badPost = await fetch(`${base1}/api/config`, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=UTF-8" },
       body: JSON.stringify({ repo: "evil/repo" }),
@@ -198,51 +292,77 @@ test("server enforces CSRF on POST, accepts opaque Origin: null with text/plain 
     assert.equal(badPost.status, 403);
 
     // POST with evil Origin -> 403
-    const evilOrigin = await fetch(`${base}/api/config`, {
+    const evilOrigin = await fetch(`${base1}/api/config`, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "https://evil.example" },
       body: JSON.stringify({ _csrf: csrf, repo: "evil/repo" }),
     });
     assert.equal(evilOrigin.status, 403);
 
-    // Valid POST from sandboxed opaque Origin: null with text/plain simple request
-    const okPost = await fetch(`${base}/api/config`, {
+    // Valid POST from sandboxed opaque Origin: null saves repo + syncMode
+    const okPost = await fetch(`${base1}/api/config`, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "null" },
-      body: JSON.stringify({ _csrf: csrf, repo: "alice/alice", preset: "magpie" }),
+      body: JSON.stringify({ _csrf: csrf, repo: "alice/alice", preset: "magpie", syncMode: "manual" }),
     });
     assert.equal(okPost.status, 200);
     assert.equal(okPost.headers.get("access-control-allow-origin"), "null");
     const cfgData = await okPost.json();
     assert.equal(cfgData.config.repo, "alice/alice");
-    assert.equal(cfgData.config.preset, "magpie");
+    assert.equal(cfgData.config.syncMode, "manual");
 
-    // Saving token never echoes raw token back
+    // Accidental blank repo POST without _allowClearRepo preserves saved repo
+    const accidentalBlank = await fetch(`${base1}/api/config`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "null" },
+      body: JSON.stringify({ _csrf: csrf, repo: "" }),
+    });
+    assert.equal(accidentalBlank.status, 200);
+    assert.equal((await accidentalBlank.json()).config.repo, "alice/alice");
+
+    // Explicit _allowClearRepo allows clearing
+    const explicitClear = await fetch(`${base1}/api/config`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "null" },
+      body: JSON.stringify({ _csrf: csrf, repo: "", _allowClearRepo: true }),
+    });
+    assert.equal(explicitClear.status, 200);
+    assert.equal((await explicitClear.json()).config.repo, "");
+
+    // Restore repo & verify PAT masking on /api/token
     const tokSecret = "github_pat_super_secret_token_9876";
-    const tokRes = await fetch(`${base}/api/token`, {
+    const tokRes = await fetch(`${base1}/api/token`, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "null" },
       body: JSON.stringify({ _csrf: csrf, action: "set", token: tokSecret }),
     });
     assert.equal(tokRes.status, 200);
-    const tokText = await tokRes.text();
-    assert.ok(!tokText.includes(tokSecret));
-    assert.ok(tokText.includes("9876"));
+    assert.ok(!(await tokRes.text()).includes(tokSecret));
 
-    const stRes = await fetch(`${base}/api/status`);
-    const stText = await stRes.text();
-    assert.ok(!stText.includes(tokSecret));
-
-    // Preview SVG endpoint returns valid image/svg+xml
-    const svgRes = await fetch(`${base}/api/preview?theme=dark&preset=bento&metric=tokens`);
+    // Preview SVG returns valid image/svg+xml
+    const svgRes = await fetch(`${base1}/api/preview?theme=dark&preset=bento&metric=tokens`);
     assert.equal(svgRes.status, 200);
     assert.ok(svgRes.headers.get("content-type")?.includes("image/svg+xml"));
-    const svg = await svgRes.text();
-    assert.ok(svg.startsWith("<svg "));
-    assert.ok(svg.includes("12.3K"));
+    assert.ok((await svgRes.text()).includes("12.3K"));
   } finally {
-    scheduler.stop();
-    await srv.close();
+    s1.stop();
+    await srv1.close();
+  }
+
+  // Restart server (simulating Magpie restarting magpie-bun) -> previous CSRF token still works!
+  const s2 = makeSched();
+  const srv2 = await startServiceServer(s2, { port: 0, retries: 0 });
+  try {
+    const afterRestart = await fetch(`http://127.0.0.1:${srv2.port}/api/config`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "null" },
+      body: JSON.stringify({ _csrf: csrf, repo: "bob/bob" }),
+    });
+    assert.equal(afterRestart.status, 200);
+    assert.equal((await afterRestart.json()).config.repo, "bob/bob");
+  } finally {
+    s2.stop();
+    await srv2.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

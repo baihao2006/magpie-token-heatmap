@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,12 +13,14 @@ import { KNOWN_SVG_FILES } from "./renderer.mjs";
 
 const GH_API_BASE = "https://api.github.com";
 const REQUEST_TIMEOUT_MS = 20_000;
-const GH_TOKEN_CACHE_TTL_MS = 10 * 60_000;
+const AUTH_CACHE_TTL_MS = 30 * 60_000;
 
-let cachedGhToken = { value: "", expiresAt: 0 };
+let cachedLocalAuth = { token: "", source: "none", expiresAt: 0 };
+let authInFlight = null;
 
 export function resetGhTokenCache() {
-  cachedGhToken = { value: "", expiresAt: 0 };
+  cachedLocalAuth = { token: "", source: "none", expiresAt: 0 };
+  authInFlight = null;
 }
 
 function isFileSafe(p) {
@@ -30,13 +32,10 @@ function isFileSafe(p) {
   }
 }
 
-/**
- * Locate the GitHub CLI binary even when GUI desktop apps launch with a minimal PATH.
- */
-export function findGhBinary(env = process.env) {
+function findBinary(winNames, unixName, winCommon, macCommon, linuxCommon, env = process.env) {
   const isWin = process.platform === "win32";
   const pathEnv = env.PATH || env.Path || "";
-  const names = isWin ? ["gh.exe", "gh.cmd", "gh"] : ["gh"];
+  const names = isWin ? winNames : [unixName];
 
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) continue;
@@ -46,36 +45,56 @@ export function findGhBinary(env = process.env) {
     }
   }
 
-  const home = os.homedir();
-  const common = isWin
-    ? [
-        path.join(env.ProgramFiles || "C:\\Program Files", "GitHub CLI", "gh.exe"),
-        path.join(env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "GitHub CLI", "gh.exe"),
-        path.join(env.LOCALAPPDATA || "", "Programs", "GitHub CLI", "gh.exe"),
-        path.join(home, "scoop", "shims", "gh.exe"),
-        "C:\\ProgramData\\chocolatey\\bin\\gh.exe",
-      ]
-    : process.platform === "darwin"
-      ? [
-          "/opt/homebrew/bin/gh",
-          "/usr/local/bin/gh",
-          "/usr/bin/gh",
-          path.join(home, ".local", "bin", "gh"),
-        ]
-      : [
-          "/usr/bin/gh",
-          "/usr/local/bin/gh",
-          "/home/linuxbrew/.linuxbrew/bin/gh",
-          path.join(home, ".local", "bin", "gh"),
-        ];
-
+  const common = isWin ? winCommon : process.platform === "darwin" ? macCommon : linuxCommon;
   for (const full of common) {
     if (isFileSafe(full)) return full;
   }
-  return "gh";
+  return unixName;
 }
 
-export function runGhAuthToken(timeoutMs = 8_000) {
+/**
+ * Locate the GitHub CLI binary even when GUI desktop apps launch with a minimal PATH.
+ */
+export function findGhBinary(env = process.env) {
+  const home = os.homedir();
+  return findBinary(
+    ["gh.exe", "gh.cmd", "gh"],
+    "gh",
+    [
+      path.join(env.ProgramFiles || "C:\\Program Files", "GitHub CLI", "gh.exe"),
+      path.join(env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "GitHub CLI", "gh.exe"),
+      path.join(env.LOCALAPPDATA || "", "Programs", "GitHub CLI", "gh.exe"),
+      path.join(home, "scoop", "shims", "gh.exe"),
+      "C:\\ProgramData\\chocolatey\\bin\\gh.exe",
+    ],
+    ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh", path.join(home, ".local", "bin", "gh")],
+    ["/usr/bin/gh", "/usr/local/bin/gh", "/home/linuxbrew/.linuxbrew/bin/gh", path.join(home, ".local", "bin", "gh")],
+    env
+  );
+}
+
+/**
+ * Locate the Git CLI binary across standard install paths.
+ */
+export function findGitBinary(env = process.env) {
+  const home = os.homedir();
+  return findBinary(
+    ["git.exe", "git.cmd", "git"],
+    "git",
+    [
+      path.join(env.ProgramFiles || "C:\\Program Files", "Git", "cmd", "git.exe"),
+      path.join(env.ProgramFiles || "C:\\Program Files", "Git", "bin", "git.exe"),
+      path.join(env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Git", "cmd", "git.exe"),
+      path.join(env.LOCALAPPDATA || "", "Programs", "Git", "cmd", "git.exe"),
+      path.join(home, "scoop", "shims", "git.exe"),
+    ],
+    ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"],
+    ["/usr/bin/git", "/usr/local/bin/git"],
+    env
+  );
+}
+
+export function runGhAuthToken(timeoutMs = 5_000) {
   const bin = findGhBinary();
   return new Promise((resolve) => {
     execFile(
@@ -94,10 +113,104 @@ export function runGhAuthToken(timeoutMs = 8_000) {
 }
 
 /**
+ * Non-interactive `git credential fill` for github.com (reuses Git Credential Manager /
+ * OS keychain / .git-credentials without ever popping up a login prompt).
+ */
+export function runGitCredentialToken(timeoutMs = 5_000) {
+  const bin = findGitBinary();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+
+    let child;
+    try {
+      child = spawn(bin, ["credential", "fill"], {
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+          GIT_ASKPASS: "",
+        },
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+      });
+    } catch {
+      done("");
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      done("");
+    }, timeoutMs);
+    timer.unref?.();
+
+    let out = "";
+    child.stdout.on("data", (d) => {
+      if (out.length < 4096) out += d.toString("utf8");
+    });
+    child.on("error", () => done(""));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        done("");
+        return;
+      }
+      for (const line of out.split(/\r?\n/)) {
+        if (line.startsWith("password=")) {
+          const pw = line.slice("password=".length).trim();
+          done(pw);
+          return;
+        }
+      }
+      done("");
+    });
+
+    try {
+      child.stdin.write("protocol=https\nhost=github.com\n\n");
+      child.stdin.end();
+    } catch {
+      done("");
+    }
+  });
+}
+
+/**
+ * Return cached/instant auth status without spawning any subprocess (for instant UI hydration).
+ */
+export function peekAuthStatus(paths, opts = {}) {
+  const saved = paths ? readSavedToken(paths) : "";
+  if (saved) return { configured: true, source: "secret", hint: maskToken(saved), pending: false };
+
+  const env = opts.env || process.env;
+  const envToken = (env.GITHUB_TOKEN || env.GH_TOKEN || "").trim();
+  if (envToken) return { configured: true, source: "env", hint: maskToken(envToken), pending: false };
+
+  if (cachedLocalAuth.expiresAt > Date.now()) {
+    return {
+      configured: Boolean(cachedLocalAuth.token),
+      source: cachedLocalAuth.source,
+      hint: cachedLocalAuth.token ? maskToken(cachedLocalAuth.token) : "",
+      pending: false,
+    };
+  }
+  return { configured: true, source: "checking", hint: "", pending: true };
+}
+
+/**
  * Resolve GitHub auth token with priority:
- * 1. Saved PAT in secret.json
+ * 1. Saved PAT in secret.json (optional CLI override)
  * 2. Environment variable GITHUB_TOKEN / GH_TOKEN
- * 3. `gh auth token` subprocess (cached 10 minutes)
+ * 3. `gh auth token` (cached 30 minutes)
+ * 4. `git credential fill` for github.com (non-interactive, cached 30 minutes)
  */
 export async function resolveAuthToken(paths, opts = {}) {
   const saved = paths ? readSavedToken(paths) : "";
@@ -112,18 +225,50 @@ export async function resolveAuthToken(paths, opts = {}) {
   }
 
   const now = Date.now();
-  if (!opts.skipCache && cachedGhToken.value && cachedGhToken.expiresAt > now) {
-    return { token: cachedGhToken.value, source: "gh", hint: maskToken(cachedGhToken.value) };
+  const hasCustomFn = Boolean(opts.ghTokenFn || opts.gitTokenFn);
+  if (!opts.skipCache && !hasCustomFn && cachedLocalAuth.expiresAt > now) {
+    return {
+      token: cachedLocalAuth.token,
+      source: cachedLocalAuth.source,
+      hint: cachedLocalAuth.token ? maskToken(cachedLocalAuth.token) : "",
+    };
   }
 
-  const ghFn = opts.ghTokenFn || runGhAuthToken;
-  const ghTok = await ghFn();
-  if (ghTok) {
-    cachedGhToken = { value: ghTok, expiresAt: now + GH_TOKEN_CACHE_TTL_MS };
-    return { token: ghTok, source: "gh", hint: maskToken(ghTok) };
-  }
+  const probe = async () => {
+    const ghFn = opts.ghTokenFn || runGhAuthToken;
+    const ghTok = await ghFn();
+    if (ghTok) {
+      if (!hasCustomFn) {
+        cachedLocalAuth = { token: ghTok, source: "gh", expiresAt: Date.now() + AUTH_CACHE_TTL_MS };
+      }
+      return { token: ghTok, source: "gh", hint: maskToken(ghTok) };
+    }
 
-  return { token: "", source: "none", hint: "" };
+    const gitFn = opts.gitTokenFn || runGitCredentialToken;
+    const gitTok = await gitFn();
+    if (gitTok) {
+      if (!hasCustomFn) {
+        cachedLocalAuth = { token: gitTok, source: "git", expiresAt: Date.now() + AUTH_CACHE_TTL_MS };
+      }
+      return { token: gitTok, source: "git", hint: maskToken(gitTok) };
+    }
+
+    if (!hasCustomFn) {
+      // Cache negative lookup briefly (60s) to avoid hammering subprocesses
+      cachedLocalAuth = { token: "", source: "none", expiresAt: Date.now() + 60_000 };
+    }
+    return { token: "", source: "none", hint: "" };
+  };
+
+  if (hasCustomFn || opts.skipCache) {
+    return probe();
+  }
+  if (!authInFlight) {
+    authInFlight = probe().finally(() => {
+      authInFlight = null;
+    });
+  }
+  return authInFlight;
 }
 
 export async function getAuthStatus(paths, opts = {}) {
@@ -132,6 +277,7 @@ export async function getAuthStatus(paths, opts = {}) {
     configured: Boolean(info.token),
     source: info.source,
     hint: info.hint,
+    pending: false,
   };
 }
 
@@ -154,7 +300,7 @@ async function ghRequest(fetchImpl, token, apiBase, method, urlPath, body) {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
     "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "magpie-token-heatmap/1.0.0",
+    "User-Agent": "magpie-token-heatmap/1.1.0",
   };
   const init = {
     method,
@@ -228,7 +374,6 @@ async function upsertBranchRef(fetchImpl, token, apiBase, repo, branch, commitSh
     return { created: false };
   } catch (err) {
     if (err instanceof GitHubApiError && (err.status === 404 || err.status === 422)) {
-      // Check if ref didn't exist yet -> create it
       try {
         await ghRequest(fetchImpl, token, apiBase, "POST", `/repos/${repo}/git/refs`, {
           ref: `refs/heads/${branch}`,
@@ -236,7 +381,6 @@ async function upsertBranchRef(fetchImpl, token, apiBase, repo, branch, commitSh
         });
         return { created: true };
       } catch (createErr) {
-        // Surface the original non-fast-forward 422 if ref already existed
         if (createErr instanceof GitHubApiError && createErr.status === 422) {
           throw err;
         }
@@ -254,7 +398,6 @@ async function publishOnce(fetchImpl, token, apiBase, cfg, files, commitMessage)
   const prefix = dir ? `${dir}/` : "";
 
   if (cfg.forceOrphan) {
-    // Dedicated orphan branch: single commit, clean tree, zero history bloat
     const treeEntries = await createBlobs(fetchImpl, token, apiBase, repo, files);
     const tree = await ghRequest(fetchImpl, token, apiBase, "POST", `/repos/${repo}/git/trees`, {
       tree: treeEntries,
@@ -281,7 +424,6 @@ async function publishOnce(fetchImpl, token, apiBase, cfg, files, commitMessage)
     };
   }
 
-  // Shared / preserve-history mode: fetch current head + tree and update only plugin-owned paths
   const refPath = encodeRefPath(branch);
   let headSha = null;
   let headTreeSha = null;
@@ -313,7 +455,6 @@ async function publishOnce(fetchImpl, token, apiBase, cfg, files, commitMessage)
   const treeEntries = await createBlobs(fetchImpl, token, apiBase, repo, files);
 
   if (headTreeSha) {
-    // Only prune stale *known* plugin-owned heatmap-*.svg files inside prefix
     const knownOwned = new Set(KNOWN_SVG_FILES.map((name) => `${prefix}${name}`));
     try {
       const existingTree = await ghRequest(
@@ -372,10 +513,6 @@ async function publishOnce(fetchImpl, token, apiBase, cfg, files, commitMessage)
   };
 }
 
-/**
- * Bootstrap a brand-new empty GitHub repository (which rejects /git/blobs with 409)
- * by creating the first file via the Contents API.
- */
 async function bootstrapEmptyRepo(fetchImpl, token, apiBase, cfg, files) {
   const first = files.entries().next().value;
   if (!first) return;
@@ -420,7 +557,7 @@ export async function publishBundle(cfg, files, paths, opts = {}) {
 
   if (!auth.token) {
     throw new Error(
-      "No GitHub token available. Save a Fine-grained PAT (Contents: Write) in the plugin UI, set GITHUB_TOKEN, or sign in with `gh auth login`."
+      "No local GitHub auth found. Sign in via Git Credential Manager (`git push`) or `gh auth login`, or set GITHUB_TOKEN."
     );
   }
 
@@ -440,8 +577,12 @@ export async function publishBundle(cfg, files, paths, opts = {}) {
     const result = await attempt(auth.token);
     return { ...result, authSource: auth.source };
   } catch (err) {
-    // If cached `gh auth token` expired (401), refresh once and retry
-    if (err instanceof GitHubApiError && err.status === 401 && auth.source === "gh" && !opts.token) {
+    if (
+      err instanceof GitHubApiError &&
+      err.status === 401 &&
+      (auth.source === "gh" || auth.source === "git") &&
+      !opts.token
+    ) {
       resetGhTokenCache();
       auth = await resolveAuthToken(paths, { ...opts, skipCache: true });
       if (auth.token) {

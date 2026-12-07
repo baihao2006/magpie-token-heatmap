@@ -8,12 +8,15 @@
   let previewTheme = "both";
   let previewMetric = "tokens";
   let currentStatus = null;
+  let formReady = false;
+  let formDirty = false;
   let toastTimer = null;
 
   const TEXT = {
     zh: {
       appTitle: "Token 热力图",
       refresh: "刷新",
+      refreshing: "刷新中…",
       sync: "同步",
       syncing: "同步中…",
       viewBoth: "双色",
@@ -23,15 +26,16 @@
       metricCost: "费用",
       settingsTitle: "设置",
       save: "保存",
-      clear: "清除",
       copy: "复制",
       copied: "已复制",
       copyFailed: "复制失败",
       lblRepo: "仓库",
       lblBranch: "分支",
+      lblSyncMode: "更新",
+      modeDaily: "每天一次",
+      modeManual: "仅手动",
       lblPreset: "预设",
       lblLang: "语言",
-      lblEnabled: "自动同步",
       lblSummary: "摘要",
       lblUpdated: "更新时间",
       lblLegend: "图例",
@@ -41,22 +45,17 @@
       lblTz: "时区",
       lblTitle: "标题",
       lblSubtitle: "副标题",
-      lblDebounce: "防抖 (s)",
-      lblMinInt: "冷却 (m)",
-      lblFallbackInt: "轮询 (m)",
       lblBin: "CLI 路径",
       lblMetrics: "导出",
       lblCache: "含缓存",
       lblForceOrphan: "孤儿分支",
       lblWriteReadme: "分支 README",
-      lblSyncStart: "启动同步",
       lblFallback: "允许降级",
       logs: "日志",
       noLogs: "无记录",
-      authNone: "未配置",
+      authMissing: "未检测到本机 Git / gh 登录态，请先执行 gh auth login 或完成 Git 鉴权",
       branchWarn: (b) => `已拦截保护分支 "${b}" 的孤儿强推`,
       saved: "已保存",
-      cleared: "已清除",
       syncOk: (sha) => `已同步 ${sha.slice(0, 7)}`,
       syncSkip: "无变化",
       stSyncing: "同步中…",
@@ -67,6 +66,7 @@
     en: {
       appTitle: "Token Heatmap",
       refresh: "Refresh",
+      refreshing: "Loading…",
       sync: "Sync",
       syncing: "Syncing…",
       viewBoth: "Both",
@@ -76,15 +76,16 @@
       metricCost: "Cost",
       settingsTitle: "Settings",
       save: "Save",
-      clear: "Clear",
       copy: "Copy",
       copied: "Copied",
       copyFailed: "Copy failed",
       lblRepo: "Repo",
       lblBranch: "Branch",
+      lblSyncMode: "Sync",
+      modeDaily: "Daily",
+      modeManual: "Manual",
       lblPreset: "Preset",
       lblLang: "Lang",
-      lblEnabled: "Auto sync",
       lblSummary: "Summary",
       lblUpdated: "Updated time",
       lblLegend: "Legend",
@@ -94,22 +95,17 @@
       lblTz: "Timezone",
       lblTitle: "Title",
       lblSubtitle: "Subtitle",
-      lblDebounce: "Debounce (s)",
-      lblMinInt: "Cooldown (m)",
-      lblFallbackInt: "Poll (m)",
       lblBin: "CLI path",
       lblMetrics: "Metrics",
       lblCache: "Cache tokens",
       lblForceOrphan: "Orphan branch",
       lblWriteReadme: "Branch README",
-      lblSyncStart: "Sync on start",
       lblFallback: "Allow fallback",
       logs: "Logs",
       noLogs: "Empty",
-      authNone: "None",
+      authMissing: "No local Git / gh auth found. Sign in with `gh auth login` or Git credentials.",
       branchWarn: (b) => `Orphan force-push blocked on "${b}"`,
       saved: "Saved",
-      cleared: "Cleared",
       syncOk: (sha) => `Synced ${sha.slice(0, 7)}`,
       syncSkip: "Up to date",
       stSyncing: "Syncing…",
@@ -122,6 +118,11 @@
   const $ = (id) => document.getElementById(id);
   const t = () => TEXT[uiLang] || TEXT.zh;
 
+  function setDirty(dirty) {
+    formDirty = Boolean(dirty);
+    $("saveCfgBtn").classList.toggle("btn-dirty", formDirty);
+  }
+
   function applyThemeAndLang() {
     document.documentElement.dataset.theme = uiDark ? "dark" : "light";
     document.documentElement.lang = uiLang;
@@ -132,6 +133,7 @@
       const k = el.getAttribute("data-i18n");
       if (typeof dict[k] === "string") el.textContent = dict[k];
     });
+    updateBranchWarning();
     if (currentStatus) renderStatus(currentStatus);
   }
 
@@ -171,7 +173,18 @@
     return res.json();
   }
 
-  function readFormConfig() {
+  function readEmbeddedInit() {
+    const el = $("hm-init");
+    if (!el || !el.textContent) return null;
+    try {
+      const parsed = JSON.parse(el.textContent);
+      return parsed && typeof parsed === "object" && parsed.config ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function readFormConfig(extra = {}) {
     const metrics = [];
     if ($("mTokens").checked) metrics.push("tokens");
     if ($("mCalls").checked) metrics.push("calls");
@@ -181,11 +194,11 @@
       repo: $("fRepo").value.trim(),
       branch: $("fBranch").value.trim() || "magpie-heatmap",
       dir: $("fDir").value.trim(),
-      enabled: $("fEnabled").checked,
+      syncMode: $("fSyncMode").value === "manual" ? "manual" : "daily",
       forceOrphan: $("fForceOrphan").checked,
       writeBranchReadme: $("fWriteReadme").checked,
-      preset: $("fPreset").value,
-      lang: $("fLang").value,
+      preset: $("fPreset").value === "magpie" ? "magpie" : "bento",
+      lang: $("fLang").value === "en" ? "en" : "zh",
       weeks: Number($("fWeeks").value) || 53,
       title: $("fTitle").value.trim(),
       subtitle: $("fSubtitle").value.trim(),
@@ -194,13 +207,10 @@
       showSummary: $("fShowSummary").checked,
       showUpdated: $("fShowUpdated").checked,
       showLegend: $("fShowLegend").checked,
-      syncOnStart: $("fSyncOnStart").checked,
       allowFallbackPublish: $("fAllowFallback").checked,
-      debounceSeconds: Number($("fDebounce").value) || 120,
-      minIntervalMinutes: Number($("fMinInt").value) || 15,
-      fallbackIntervalMinutes: Number($("fFallbackInt").value) || 60,
       timezone: $("fTimezone").value.trim() || "local",
       magpieBin: $("fMagpieBin").value.trim(),
+      ...extra,
     };
   }
 
@@ -208,29 +218,30 @@
     $("fRepo").value = cfg.repo || "";
     $("fBranch").value = cfg.branch || "magpie-heatmap";
     $("fDir").value = cfg.dir || "";
-    $("fEnabled").checked = Boolean(cfg.enabled);
-    $("fForceOrphan").checked = Boolean(cfg.forceOrphan);
-    $("fWriteReadme").checked = Boolean(cfg.writeBranchReadme);
-    $("fPreset").value = cfg.preset || "bento";
-    $("fLang").value = cfg.lang || "zh";
+    $("fSyncMode").value = cfg.syncMode === "manual" ? "manual" : "daily";
+    $("fForceOrphan").checked = cfg.forceOrphan !== false;
+    $("fWriteReadme").checked = cfg.writeBranchReadme !== false;
+    $("fPreset").value = cfg.preset === "magpie" ? "magpie" : "bento";
+    $("fLang").value = cfg.lang === "en" ? "en" : "zh";
     $("fWeeks").value = cfg.weeks || 53;
     $("fTitle").value = cfg.title || "";
     $("fSubtitle").value = cfg.subtitle || "";
-    const ms = new Set(cfg.metrics || ["tokens"]);
+    const ms = new Set(Array.isArray(cfg.metrics) && cfg.metrics.length ? cfg.metrics : ["tokens"]);
     $("mTokens").checked = ms.has("tokens");
     $("mCalls").checked = ms.has("calls");
     $("mCost").checked = ms.has("cost");
-    $("fIncludeCache").checked = Boolean(cfg.includeCache);
-    $("fShowSummary").checked = Boolean(cfg.showSummary);
-    $("fShowUpdated").checked = Boolean(cfg.showUpdated);
-    $("fShowLegend").checked = Boolean(cfg.showLegend);
-    $("fSyncOnStart").checked = Boolean(cfg.syncOnStart);
+    $("fIncludeCache").checked = cfg.includeCache !== false;
+    $("fShowSummary").checked = cfg.showSummary !== false;
+    $("fShowUpdated").checked = cfg.showUpdated !== false;
+    $("fShowLegend").checked = cfg.showLegend !== false;
     $("fAllowFallback").checked = Boolean(cfg.allowFallbackPublish);
-    $("fDebounce").value = cfg.debounceSeconds ?? 120;
-    $("fMinInt").value = cfg.minIntervalMinutes ?? 15;
-    $("fFallbackInt").value = cfg.fallbackIntervalMinutes ?? 60;
     $("fTimezone").value = cfg.timezone || "local";
     $("fMagpieBin").value = cfg.magpieBin || "";
+    formReady = true;
+    setDirty(false);
+    $("saveCfgBtn").disabled = false;
+    $("syncBtn").disabled = false;
+    $("refreshBtn").disabled = false;
     updateBranchWarning();
   }
 
@@ -269,19 +280,61 @@
     card.hidden = false;
   }
 
-  function updatePreview(refresh = false) {
+  function loadImg(imgEl, wrapEl, src) {
+    return new Promise((resolve) => {
+      wrapEl.classList.add("loading");
+      const done = (ok) => {
+        wrapEl.classList.remove("loading");
+        if (ok) imgEl.classList.add("ready");
+        resolve(ok);
+      };
+      imgEl.onload = () => done(true);
+      imgEl.onerror = () => done(false);
+      imgEl.src = src;
+    });
+  }
+
+  async function updatePreview(refresh = false) {
     const preset = $("fPreset").value || "bento";
     const lang = $("fLang").value || "zh";
     const showSummary = $("fShowSummary").checked ? "1" : "0";
     const showUpdated = $("fShowUpdated").checked ? "1" : "0";
     const showLegend = $("fShowLegend").checked ? "1" : "0";
-    const common = `metric=${encodeURIComponent(previewMetric)}&preset=${encodeURIComponent(preset)}&lang=${encodeURIComponent(lang)}&showSummary=${showSummary}&showUpdated=${showUpdated}&showLegend=${showLegend}${refresh ? "&refresh=1" : ""}&_=${Date.now()}`;
+    const stamp = Date.now();
+    const common = `metric=${encodeURIComponent(previewMetric)}&preset=${encodeURIComponent(preset)}&lang=${encodeURIComponent(lang)}&showSummary=${showSummary}&showUpdated=${showUpdated}&showLegend=${showLegend}&_=${stamp}`;
 
-    $("previewDarkWrap").hidden = previewTheme === "light";
-    $("previewLightWrap").hidden = previewTheme === "dark";
-    if (previewTheme !== "light") $("previewDark").src = `./api/preview?theme=dark&${common}`;
-    if (previewTheme !== "dark") $("previewLight").src = `./api/preview?theme=light&${common}`;
+    const showDark = previewTheme !== "light";
+    const showLight = previewTheme !== "dark";
+    $("previewDarkWrap").hidden = !showDark;
+    $("previewLightWrap").hidden = !showLight;
     updateSnippet();
+
+    const btn = $("refreshBtn");
+    if (refresh) {
+      btn.disabled = true;
+      btn.textContent = t().refreshing;
+    }
+
+    try {
+      const tasks = [];
+      // On explicit refresh, pass refresh=1 on the first image; server coalesces the single CLI scan
+      if (showDark) {
+        tasks.push(loadImg($("previewDark"), $("previewDarkWrap"), `./api/preview?theme=dark${refresh ? "&refresh=1" : ""}&${common}`));
+      }
+      if (showLight) {
+        tasks.push(loadImg($("previewLight"), $("previewLightWrap"), `./api/preview?theme=light${refresh && !showDark ? "&refresh=1" : ""}&${common}`));
+      }
+      await Promise.all(tasks);
+      if (refresh && showDark && showLight) {
+        // Re-fetch light from the just-refreshed memory cache (< 2ms) so both show identical timestamp
+        await loadImg($("previewLight"), $("previewLightWrap"), `./api/preview?theme=light&${common}&r=1`);
+      }
+    } finally {
+      if (refresh && formReady) {
+        btn.disabled = false;
+        btn.textContent = t().refresh;
+      }
+    }
   }
 
   function renderStatus(st) {
@@ -307,7 +360,7 @@
       lbl.textContent = dict.stDegraded;
       box.title = s.lastError || "";
       box.hidden = false;
-    } else if (key === "unconfigured") {
+    } else if (key === "unconfigured" && !st.config?.repo) {
       box.className = "status warn";
       lbl.textContent = dict.stUnconf;
       box.hidden = false;
@@ -320,8 +373,16 @@
       box.hidden = true;
     }
 
+    // Only surface auth banner when local Git/gh probe finished and found no credentials
     const auth = st.auth || {};
-    $("authState").textContent = auth.configured ? `${auth.source} · ${auth.hint}` : dict.authNone;
+    const authWarn = $("authWarn");
+    if (!auth.pending && auth.configured === false) {
+      authWarn.textContent = dict.authMissing;
+      authWarn.hidden = false;
+    } else {
+      authWarn.hidden = true;
+    }
+
     updateSnippet();
 
     const logsEl = $("logsList");
@@ -350,13 +411,29 @@
 
   async function init() {
     applyThemeAndLang();
+
+    // Instant 0ms hydration from server-embedded #hm-init JSON (zero blank form flash)
+    const embedded = readEmbeddedInit();
+    if (embedded) {
+      fillForm(embedded.config);
+      renderStatus(embedded);
+      void updatePreview(false);
+    }
+
+    // Background check to resolve auth status (if still pending) and latest state
     try {
       const st = await apiGet("./api/status");
-      fillForm(st.config);
+      if (!formReady || !formDirty) {
+        fillForm(st.config);
+      }
       renderStatus(st);
-      updatePreview(false);
+      if (!embedded) {
+        void updatePreview(false);
+      }
     } catch (err) {
-      showToast(String(err.message || err), "err");
+      if (!embedded) {
+        showToast(String(err.message || err), "err");
+      }
     }
   }
 
@@ -368,14 +445,17 @@
     uiLang = uiLang === "zh" ? "en" : "zh";
     applyThemeAndLang();
   };
-  $("refreshBtn").onclick = () => updatePreview(true);
+  $("refreshBtn").onclick = () => {
+    if (!formReady) return;
+    void updatePreview(true);
+  };
 
   $("segTheme").onclick = (e) => {
     const btn = e.target.closest("button[data-val]");
     if (!btn) return;
     previewTheme = btn.dataset.val;
     $("segTheme").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === btn));
-    updatePreview(false);
+    void updatePreview(false);
   };
 
   $("segMetric").onclick = (e) => {
@@ -383,21 +463,34 @@
     if (!btn) return;
     previewMetric = btn.dataset.val;
     $("segMetric").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === btn));
-    updatePreview(false);
+    void updatePreview(false);
   };
 
-  for (const id of ["fPreset", "fLang", "fShowSummary", "fShowUpdated", "fShowLegend"]) {
-    $(id).addEventListener("change", () => updatePreview(false));
-  }
-  for (const id of ["fRepo", "fBranch", "fDir", "fForceOrphan"]) {
-    $(id).addEventListener("input", () => {
-      updateBranchWarning();
-      updateSnippet();
-    });
-    $(id).addEventListener("change", () => {
-      updateBranchWarning();
-      updateSnippet();
-    });
+  const formIds = [
+    "fRepo", "fBranch", "fDir", "fSyncMode", "fPreset", "fLang", "fWeeks",
+    "fTimezone", "fTitle", "fSubtitle", "fMagpieBin", "mTokens", "mCalls", "mCost",
+    "fIncludeCache", "fShowSummary", "fShowUpdated", "fShowLegend",
+    "fForceOrphan", "fWriteReadme", "fAllowFallback",
+  ];
+  const instantPreviewIds = new Set(["fPreset", "fLang", "fShowSummary", "fShowUpdated", "fShowLegend"]);
+  const snippetIds = new Set(["fRepo", "fBranch", "fDir", "fForceOrphan"]);
+
+  for (const id of formIds) {
+    const el = $(id);
+    if (!el) continue;
+    const onEdit = (isChange) => {
+      if (!formReady) return;
+      setDirty(true);
+      if (snippetIds.has(id)) {
+        updateBranchWarning();
+        updateSnippet();
+      }
+      if (isChange && instantPreviewIds.has(id)) {
+        void updatePreview(false);
+      }
+    };
+    el.addEventListener("input", () => onEdit(false));
+    el.addEventListener("change", () => onEdit(true));
   }
 
   $("copySnippetBtn").onclick = async () => {
@@ -423,10 +516,20 @@
   };
 
   $("saveCfgBtn").onclick = async () => {
+    if (!formReady) return;
     const btn = $("saveCfgBtn");
     btn.disabled = true;
     try {
-      const { res, data } = await apiPost("./api/config", readFormConfig());
+      const patch = readFormConfig({ _allowClearRepo: true });
+      const prev = currentStatus?.config;
+      const needsCollect =
+        prev &&
+        (prev.weeks !== patch.weeks ||
+          prev.includeCache !== patch.includeCache ||
+          prev.timezone !== patch.timezone ||
+          prev.magpieBin !== patch.magpieBin);
+
+      const { res, data } = await apiPost("./api/config", patch);
       if (!res.ok || !data.ok) {
         showToast(data.error || "Save failed", "err");
         return;
@@ -434,57 +537,40 @@
       if (data.status) {
         fillForm(data.status.config);
         renderStatus(data.status);
+      } else {
+        setDirty(false);
       }
-      updatePreview(true);
+      void updatePreview(Boolean(needsCollect));
       showToast(t().saved, "ok");
+    } catch (err) {
+      showToast(String(err.message || err), "err");
     } finally {
       btn.disabled = false;
     }
   };
 
-  $("saveTokenBtn").onclick = async () => {
-    const tok = $("fToken").value.trim();
-    if (!tok) return;
-    const { res, data } = await apiPost("./api/token", { action: "set", token: tok });
-    if (!res.ok || !data.ok) {
-      showToast(data.error || "Failed", "err");
-      return;
-    }
-    $("fToken").value = "";
-    if (currentStatus) {
-      currentStatus.auth = data.auth;
-      renderStatus(currentStatus);
-    }
-    showToast(t().saved, "ok");
-  };
-
-  $("clearTokenBtn").onclick = async () => {
-    const { res, data } = await apiPost("./api/token", { action: "clear" });
-    if (!res.ok || !data.ok) {
-      showToast(data.error || "Failed", "err");
-      return;
-    }
-    $("fToken").value = "";
-    if (currentStatus) {
-      currentStatus.auth = data.auth;
-      renderStatus(currentStatus);
-    }
-    showToast(t().cleared, "ok");
-  };
-
   $("syncBtn").onclick = async () => {
+    if (!formReady) return;
     const btn = $("syncBtn");
     btn.disabled = true;
     btn.textContent = t().syncing;
     try {
-      const saved = await apiPost("./api/config", readFormConfig());
-      if (!saved.res.ok || !saved.data.ok) {
-        showToast(saved.data.error || "Invalid config", "err");
-        return;
+      // Only persist config if the user actually modified the form (never wipe with empty repo)
+      if (formDirty) {
+        const saved = await apiPost("./api/config", readFormConfig());
+        if (!saved.res.ok || !saved.data.ok) {
+          showToast(saved.data.error || "Invalid config", "err");
+          return;
+        }
+        if (saved.data.status) {
+          fillForm(saved.data.status.config);
+        } else {
+          setDirty(false);
+        }
       }
       const { data } = await apiPost("./api/sync", { force: true });
       if (data.status) renderStatus(data.status);
-      updatePreview(false);
+      void updatePreview(false);
       if (data.ok) {
         showToast(data.skipped ? t().syncSkip : t().syncOk(data.commitSha || ""), "ok");
       } else {

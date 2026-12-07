@@ -150,6 +150,11 @@ html, body {
   background: var(--card-2);
 }
 
+.btn-dirty {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .btn-ghost {
   background: transparent;
   border-color: transparent;
@@ -239,7 +244,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 96px;
+  aspect-ratio: 880 / 212;
+  overflow: hidden;
 }
 
 .preview-dark { background: #090c11; }
@@ -250,6 +256,16 @@ html, body {
   max-width: 880px;
   height: auto;
   display: block;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.preview-box img.ready {
+  opacity: 1;
+}
+
+.preview-box.loading img.ready {
+  opacity: 0.45;
 }
 
 .form-grid {
@@ -260,7 +276,7 @@ html, body {
 
 .row-main {
   display: grid;
-  grid-template-columns: 2fr 1.3fr 0.9fr 0.7fr;
+  grid-template-columns: 2fr 1.25fr 0.95fr 0.8fr 0.65fr;
   gap: 8px;
 }
 
@@ -284,15 +300,7 @@ html, body {
   color: var(--muted);
 }
 
-.label-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .field input[type="text"],
-.field input[type="password"],
 .field input[type="number"],
 .field select {
   width: 100%;
@@ -311,17 +319,6 @@ html, body {
   border-color: var(--accent);
 }
 
-.inline-row {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-
-.inline-row input {
-  flex: 1;
-  min-width: 0;
-}
-
 .checks-inline {
   display: flex;
   align-items: center;
@@ -337,6 +334,10 @@ html, body {
   color: var(--fg-2);
   cursor: pointer;
   user-select: none;
+}
+
+.check input[type="checkbox"] {
+  accent-color: var(--accent);
 }
 
 .alert {
@@ -421,7 +422,7 @@ html, body {
 .log-time { color: var(--muted); }
 .log-msg { word-break: break-word; color: var(--fg-2); }
 
-@media (max-width: 720px) {
+@media (max-width: 740px) {
   .row-main, .row-2, .row-3 {
     grid-template-columns: 1fr;
   }

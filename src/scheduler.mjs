@@ -1,24 +1,40 @@
 import fs from "node:fs";
 import path from "node:path";
-import { computeDataHash, createDayAccumulator } from "./aggregator.mjs";
+import { computeDataHash, createDayAccumulator, makeDateFormatter } from "./aggregator.mjs";
 import { collectUsage, findMagpieBinary } from "./collector.mjs";
 import {
   appendLog,
   atomicWriteFileSync,
   buildMarkdownSnippet,
+  getFileMtimeMs,
   getStorePaths,
   loadConfig,
   loadState,
+  readJsonSafe,
   redactSecrets,
   saveConfig,
   saveState,
   validateConfigForPublish,
 } from "./config.mjs";
-import { getAuthStatus, publishBundle } from "./publisher.mjs";
+import { getAuthStatus, peekAuthStatus, publishBundle } from "./publisher.mjs";
 import { renderArtifactBundle, renderHeatmapSvg, svgFilename } from "./renderer.mjs";
 
 const GLOBAL_KEY = "__magpieTokenHeatmapRuntime";
-const PREVIEW_CACHE_TTL_MS = 15_000;
+const MEMORY_CACHE_TTL_MS = 30 * 60_000; // 30 min in-memory preview cache
+const DAILY_CHECK_INTERVAL_MS = 30 * 60_000; // lightweight date check every 30 min (no subprocess until day changes)
+const STARTUP_DELAY_MS = 30_000; // calm startup delay
+
+function cacheKeyFor(cfg) {
+  return `${cfg.weeks}|${cfg.includeCache}|${cfg.timezone}|${cfg.magpieBin}`;
+}
+
+function getSyncedDate(state, timezone) {
+  if (state.lastSyncDate) return state.lastSyncDate;
+  if (!state.lastSyncAt) return "";
+  const d = new Date(state.lastSyncAt);
+  if (!Number.isFinite(d.getTime())) return "";
+  return makeDateFormatter(timezone)(d);
+}
 
 export function createScheduler(opts = {}) {
   const collectFn = opts.collectUsage || collectUsage;
@@ -40,85 +56,164 @@ export function createScheduler(opts = {}) {
   if (config.magpieBin && !opts.magpieConfigDir) {
     paths = resolvePaths(config.magpieBin);
   }
+  let configMtimeMs = getFileMtimeMs(paths.configPath);
   let state = loadState(paths);
 
   let runningPromise = null;
-  let pendingAfterCurrent = false;
-  let debounceTimer = null;
-  let cooldownTimer = null;
+  let collectInFlight = null;
+  let collectInFlightKey = "";
   let startupTimer = null;
-  let fallbackTimer = null;
-  let scheduledForMs = 0;
+  let dailyTimer = null;
   let started = false;
   let serverInfo = { port: null, requestedPort: config.port, fallback: false };
   let previewCache = { heatmap: null, meta: null, key: "", expiresAt: 0 };
+
+  const syncConfigFromDiskIfChanged = () => {
+    const mtime = getFileMtimeMs(paths.configPath);
+    if (mtime > 0 && mtime !== configMtimeMs) {
+      const memPort = config.port;
+      config = loadConfig(paths, null);
+      if (hostOptions && Number(hostOptions.port) > 0) {
+        config = { ...config, port: memPort };
+      }
+      configMtimeMs = mtime;
+    }
+  };
 
   const persistState = () => {
     state = saveState(paths, state);
   };
 
-  const clearScheduledTimers = () => {
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
+  const readDiskHeatmapCache = (key) => {
+    const raw = readJsonSafe(paths.cachePath, null);
+    if (!raw || raw.v !== 1 || raw.key !== key || !raw.heatmap || !Array.isArray(raw.heatmap.days)) {
+      return null;
     }
-    if (cooldownTimer) {
-      clearTimeout(cooldownTimer);
-      cooldownTimer = null;
-    }
-    scheduledForMs = 0;
+    return {
+      heatmap: raw.heatmap,
+      meta: raw.meta || { sourceMode: "disk-cache", acceptedRows: 0, skippedRows: 0, cliError: null },
+      savedAt: raw.savedAt || 0,
+    };
   };
 
-  const restartFallbackTimer = () => {
-    if (fallbackTimer) {
-      clearInterval(fallbackTimer);
-      fallbackTimer = null;
+  const writeDiskHeatmapCache = (key, heatmap, meta) => {
+    try {
+      atomicWriteFileSync(
+        paths.cachePath,
+        JSON.stringify({ v: 1, key, savedAt: Date.now(), heatmap, meta })
+      );
+    } catch {
+      // best-effort preview cache
     }
-    if (!started || !config.enabled) return;
-    const ms = Math.max(5, config.fallbackIntervalMinutes) * 60_000;
-    fallbackTimer = setInterval(() => {
-      if (!config.enabled || !config.repo) return;
-      void sync({ reason: "fallback-timer", force: false });
-    }, ms);
-    fallbackTimer.unref?.();
   };
 
+  const stopTimers = () => {
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+    if (dailyTimer) {
+      clearInterval(dailyTimer);
+      dailyTimer = null;
+    }
+  };
+
+  const isDailySyncDue = (now = nowFn()) => {
+    if (config.syncMode !== "daily" || !config.repo) return false;
+    state = loadState(paths);
+    const todayIso = makeDateFormatter(config.timezone)(now);
+    const lastDate = getSyncedDate(state, config.timezone);
+    return lastDate !== todayIso;
+  };
+
+  const maybeRunDailySync = (reason) => {
+    syncConfigFromDiskIfChanged();
+    if (!isDailySyncDue()) return false;
+    void sync({ reason, force: false });
+    return true;
+  };
+
+  const restartDailyTimer = () => {
+    if (dailyTimer) {
+      clearInterval(dailyTimer);
+      dailyTimer = null;
+    }
+    if (!started || config.syncMode !== "daily") return;
+    dailyTimer = setInterval(() => {
+      maybeRunDailySync("daily");
+    }, DAILY_CHECK_INTERVAL_MS);
+    dailyTimer.unref?.();
+  };
+
+  /**
+   * Collect and aggregate usage records with:
+   * 1. Instant memory cache (`MEMORY_CACHE_TTL_MS`)
+   * 2. Instant disk cache (`heatmap-cache.json`) across Magpie restarts
+   * 3. Single-flight in-flight promise coalescing (dark + light requests share ONE CLI spawn)
+   */
   const collectAndAggregate = async (overrideCfg = null, options = {}) => {
     const cfg = overrideCfg || config;
     const now = nowFn();
-    const cacheKey = `${cfg.weeks}|${cfg.includeCache}|${cfg.timezone}|${cfg.magpieBin}`;
-    if (
-      options.useCache &&
-      previewCache.heatmap &&
-      previewCache.key === cacheKey &&
-      now.getTime() < previewCache.expiresAt
-    ) {
-      return { heatmap: previewCache.heatmap, meta: previewCache.meta, cached: true };
+    const key = cacheKeyFor(cfg);
+
+    if (options.useCache) {
+      if (previewCache.heatmap && previewCache.key === key && now.getTime() < previewCache.expiresAt) {
+        return { heatmap: previewCache.heatmap, meta: previewCache.meta, cached: true };
+      }
+      const disk = readDiskHeatmapCache(key);
+      if (disk) {
+        previewCache = {
+          heatmap: disk.heatmap,
+          meta: disk.meta,
+          key,
+          expiresAt: now.getTime() + MEMORY_CACHE_TTL_MS,
+        };
+        return { heatmap: disk.heatmap, meta: disk.meta, cached: true, fromDisk: true };
+      }
     }
 
-    const acc = createDayAccumulator({
-      weeks: cfg.weeks,
-      includeCache: cfg.includeCache,
-      timezone: cfg.timezone,
-      now,
-    });
+    // Coalesce concurrent CLI runs for the same aggregation parameters
+    if (collectInFlight && collectInFlightKey === key) {
+      return collectInFlight;
+    }
 
-    const meta = await collectFn(acc.add, {
-      magpieBin: cfg.magpieBin,
-      magpieConfigDir: paths.magpieConfigDir,
-      usageJsonlPath: paths.usageJsonlPath,
-      onReset: acc.reset,
-    });
-    const heatmap = acc.finalize();
+    const job = (async () => {
+      const acc = createDayAccumulator({
+        weeks: cfg.weeks,
+        includeCache: cfg.includeCache,
+        timezone: cfg.timezone,
+        now: nowFn(),
+      });
 
-    previewCache = {
-      heatmap,
-      meta,
-      key: cacheKey,
-      expiresAt: now.getTime() + PREVIEW_CACHE_TTL_MS,
-    };
+      const meta = await collectFn(acc.add, {
+        magpieBin: cfg.magpieBin,
+        magpieConfigDir: paths.magpieConfigDir,
+        usageJsonlPath: paths.usageJsonlPath,
+        onReset: acc.reset,
+      });
+      const heatmap = acc.finalize();
 
-    return { heatmap, meta, cached: false };
+      previewCache = {
+        heatmap,
+        meta,
+        key,
+        expiresAt: nowFn().getTime() + MEMORY_CACHE_TTL_MS,
+      };
+      writeDiskHeatmapCache(key, heatmap, meta);
+
+      return { heatmap, meta, cached: false };
+    })();
+
+    collectInFlight = job;
+    collectInFlightKey = key;
+    try {
+      return await job;
+    } finally {
+      if (collectInFlight === job) {
+        collectInFlight = null;
+        collectInFlightKey = "";
+      }
+    }
   };
 
   const writeLocalArtifacts = (bundle, outDir = paths.outDir) => {
@@ -133,6 +228,7 @@ export function createScheduler(opts = {}) {
   };
 
   const renderLocal = async (options = {}) => {
+    syncConfigFromDiskIfChanged();
     const cfg = options.config || config;
     const { heatmap, meta } = await collectAndAggregate(cfg, { useCache: false });
     const bundle = renderArtifactBundle(heatmap, cfg);
@@ -143,10 +239,12 @@ export function createScheduler(opts = {}) {
   };
 
   const renderPreviewSvg = async (params = {}) => {
+    syncConfigFromDiskIfChanged();
     const theme = params.theme === "light" ? "light" : "dark";
     const metric =
       params.metric === "calls" || params.metric === "cost" ? params.metric : "tokens";
-    const preset = params.preset === "magpie" || params.preset === "bento" ? params.preset : config.preset;
+    const preset =
+      params.preset === "magpie" || params.preset === "bento" ? params.preset : config.preset;
     const lang = params.lang === "en" || params.lang === "zh" ? params.lang : config.lang;
     const showSummary =
       params.showSummary !== undefined ? Boolean(params.showSummary) : config.showSummary;
@@ -155,7 +253,7 @@ export function createScheduler(opts = {}) {
     const showLegend =
       params.showLegend !== undefined ? Boolean(params.showLegend) : config.showLegend;
 
-    const { heatmap, meta } = await collectAndAggregate(config, {
+    const { heatmap, meta, cached } = await collectAndAggregate(config, {
       useCache: !params.refresh,
     });
     const svg = renderHeatmapSvg(heatmap, {
@@ -169,16 +267,18 @@ export function createScheduler(opts = {}) {
       showUpdated,
       showLegend,
     });
-    return { svg, heatmap, meta, filename: svgFilename(metric, theme) };
+    return { svg, heatmap, meta, cached, filename: svgFilename(metric, theme) };
   };
 
   const runSyncInternal = async (syncOpts = {}) => {
+    syncConfigFromDiskIfChanged();
     const reason = syncOpts.reason || "manual";
     const force = Boolean(syncOpts.force);
     const allowFallback = Boolean(syncOpts.allowFallback || config.allowFallbackPublish);
     const now = nowFn();
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
+    const todayIso = makeDateFormatter(config.timezone)(now);
 
     state = loadState(paths);
     const configErrors = validateConfigForPublish(config);
@@ -220,13 +320,11 @@ export function createScheduler(opts = {}) {
         skippedRows: meta.skippedRows,
       };
 
-      // Always write fresh local preview bundle
       const bundle = renderArtifactBundle(heatmap, config);
       writeLocalArtifacts(bundle, paths.outDir);
 
-      // Degraded publish gate: never auto-overwrite a live heatmap with gateway-only jsonl-fallback
       if (meta.sourceMode === "jsonl-fallback" && !allowFallback) {
-        const msg = `Aborted publish on degraded jsonl-fallback (CLI error: ${meta.cliError || "unavailable"}). Enable allowFallbackPublish or pass --allow-fallback to override.`;
+        const msg = `Aborted publish on degraded jsonl-fallback (CLI error: ${meta.cliError || "unavailable"}).`;
         state.lastStatus = "degraded-skipped";
         state.lastError = msg;
         appendLog(state, "warn", `[${reason}] ${msg}`);
@@ -240,11 +338,11 @@ export function createScheduler(opts = {}) {
         };
       }
 
-      // Hash dedup check (bypassed when force === true so manual Sync Now / settings test always pushes)
       if (!force && state.lastDataHash && state.lastDataHash === dataHash) {
+        state.lastSyncDate = todayIso;
         state.lastStatus = "unchanged";
         state.lastError = null;
-        appendLog(state, "info", `[${reason}] No usage or style change detected; skipped push.`);
+        appendLog(state, "info", `[${reason}] No change detected; skipped push.`);
         persistState();
         return {
           ok: true,
@@ -261,7 +359,9 @@ export function createScheduler(opts = {}) {
         commitMessage: syncOpts.commitMessage,
       });
 
-      state.lastSyncAt = nowFn().toISOString();
+      const doneAt = nowFn();
+      state.lastSyncAt = doneAt.toISOString();
+      state.lastSyncDate = makeDateFormatter(config.timezone)(doneAt);
       state.lastCommitSha = pubRes.commitSha;
       state.lastDataHash = dataHash;
       state.lastStatus = "synced";
@@ -270,7 +370,7 @@ export function createScheduler(opts = {}) {
       appendLog(
         state,
         "info",
-        `[${reason}] Synced ${pubRes.files.length} file(s) to ${config.repo}@${config.branch} (${pubRes.commitSha.slice(0, 7)}, ${pubRes.mode}, ${meta.sourceMode}).`
+        `[${reason}] Synced ${pubRes.files.length} file(s) to ${config.repo}@${config.branch} (${pubRes.commitSha.slice(0, 7)}, ${pubRes.authSource}).`
       );
       persistState();
 
@@ -299,7 +399,6 @@ export function createScheduler(opts = {}) {
 
   const sync = (syncOpts = {}) => {
     if (runningPromise) {
-      pendingAfterCurrent = true;
       return runningPromise;
     }
     const p = (async () => {
@@ -307,69 +406,32 @@ export function createScheduler(opts = {}) {
         return await runSyncInternal(syncOpts);
       } finally {
         runningPromise = null;
-        if (pendingAfterCurrent) {
-          pendingAfterCurrent = false;
-          // Schedule follow-up respectfully through cooldown
-          scheduleRespectingCooldown("queued-activity");
-        }
       }
     })();
     runningPromise = p;
     return p;
   };
 
-  const scheduleRespectingCooldown = (reason) => {
-    if (!config.enabled || !config.repo) return;
-    const nowMs = nowFn().getTime();
-    const minMs = Math.max(1, config.minIntervalMinutes) * 60_000;
-    const lastMs = state.lastAttemptMs || 0;
-    const remaining = lastMs > 0 ? minMs - (nowMs - lastMs) : 0;
-
-    if (remaining <= 0) {
-      scheduledForMs = 0;
-      void sync({ reason, force: false });
-      return;
-    }
-    if (cooldownTimer) return; // already scheduled at the cooldown boundary
-    scheduledForMs = nowMs + remaining;
-    cooldownTimer = setTimeout(() => {
-      cooldownTimer = null;
-      scheduledForMs = 0;
-      void sync({ reason, force: false });
-    }, remaining);
-    cooldownTimer.unref?.();
-  };
-
-  /**
-   * Non-blocking notification called synchronously from `onResponse` hook.
-   */
+  // Kept for backwards compatibility if hooks.mjs is imported directly: only checks daily rollover
   const notifyActivity = () => {
-    if (!config.enabled || !config.repo) return false;
-    const debounceMs = Math.max(5, config.debounceSeconds) * 1000;
-    if (debounceTimer) clearTimeout(debounceTimer);
-    const targetMs = nowFn().getTime() + debounceMs;
-    if (!cooldownTimer || targetMs < scheduledForMs) {
-      scheduledForMs = targetMs;
-    }
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null;
-      scheduleRespectingCooldown("hook-activity");
-    }, debounceMs);
-    debounceTimer.unref?.();
-    return true;
+    if (config.syncMode !== "daily" || !config.repo) return false;
+    return maybeRunDailySync("daily");
   };
 
   const start = (startOpts = {}) => {
     if (started) return;
     started = true;
-    restartFallbackTimer();
+    restartDailyTimer();
+
+    // Warm local auth probe asynchronously without blocking host or page startup
+    void getAuthStatus(paths, opts).catch(() => {});
 
     const startupDelayMs =
-      typeof startOpts.startupDelayMs === "number" ? startOpts.startupDelayMs : 5_000;
-    if (config.enabled && config.syncOnStart && config.repo && startupDelayMs >= 0) {
+      typeof startOpts.startupDelayMs === "number" ? startOpts.startupDelayMs : STARTUP_DELAY_MS;
+    if (config.syncMode === "daily" && config.repo && startupDelayMs >= 0) {
       startupTimer = setTimeout(() => {
         startupTimer = null;
-        void sync({ reason: "startup", force: false });
+        maybeRunDailySync("daily");
       }, startupDelayMs);
       startupTimer.unref?.();
     }
@@ -377,46 +439,50 @@ export function createScheduler(opts = {}) {
 
   const stop = () => {
     started = false;
-    clearScheduledTimers();
-    if (startupTimer) {
-      clearTimeout(startupTimer);
-      startupTimer = null;
-    }
-    if (fallbackTimer) {
-      clearInterval(fallbackTimer);
-      fallbackTimer = null;
-    }
+    stopTimers();
   };
 
-  const getConfig = () => ({ ...config, metrics: [...config.metrics] });
+  const getConfig = () => {
+    syncConfigFromDiskIfChanged();
+    return { ...config, metrics: [...config.metrics] };
+  };
 
   const updateConfig = (patch) => {
+    syncConfigFromDiskIfChanged();
     const prevBin = config.magpieBin;
-    config = saveConfig(paths, { ...config, ...patch });
+    const prevKey = cacheKeyFor(config);
+    const memPort = config.port;
+    const saved = saveConfig(paths, { ...config, ...patch });
+    config =
+      hostOptions && Number(hostOptions.port) > 0 && patch.port === undefined
+        ? { ...saved, port: memPort }
+        : saved;
+    configMtimeMs = getFileMtimeMs(paths.configPath);
+
     if (config.magpieBin !== prevBin && !opts.magpieConfigDir) {
       paths = resolvePaths(config.magpieBin);
       state = loadState(paths);
+      configMtimeMs = getFileMtimeMs(paths.configPath);
     }
-    // Invalidate preview cache when data-affecting options change
-    previewCache.expiresAt = 0;
-    restartFallbackTimer();
-    return getConfig();
+    if (cacheKeyFor(config) !== prevKey) {
+      previewCache.expiresAt = 0;
+    }
+    restartDailyTimer();
+    return { ...config, metrics: [...config.metrics] };
   };
 
   const setServerInfo = (info) => {
     serverInfo = { ...serverInfo, ...info };
   };
 
-  const getStatus = async () => {
-    state = loadState(paths);
-    const auth = await getAuthStatus(paths, opts);
+  const buildStatusPayload = (auth) => {
     const snippets = {};
     for (const m of config.metrics) {
       snippets[m] = buildMarkdownSnippet(config, m);
     }
     return {
       running: Boolean(runningPromise),
-      scheduledAt: scheduledForMs > 0 ? new Date(scheduledForMs).toISOString() : null,
+      hasCache: Boolean(previewCache.heatmap || fs.existsSync(paths.cachePath)),
       auth,
       server: serverInfo,
       configDir: paths.magpieConfigDir,
@@ -424,8 +490,33 @@ export function createScheduler(opts = {}) {
       outDir: paths.outDir,
       snippets,
       state,
-      config: getConfig(),
+      config: { ...config, metrics: [...config.metrics] },
     };
+  };
+
+  /**
+   * Synchronous zero-subprocess status snapshot used to hydrate `GET /` HTML instantly.
+   */
+  const getStatusFast = () => {
+    syncConfigFromDiskIfChanged();
+    state = loadState(paths);
+    const auth = peekAuthStatus(paths, opts);
+    if (auth.pending) {
+      void getAuthStatus(paths, opts).catch(() => {});
+    }
+    return buildStatusPayload(auth);
+  };
+
+  const getStatus = async (statusOpts = {}) => {
+    syncConfigFromDiskIfChanged();
+    state = loadState(paths);
+    const auth = statusOpts.fast
+      ? peekAuthStatus(paths, opts)
+      : await getAuthStatus(paths, opts);
+    if (auth.pending) {
+      void getAuthStatus(paths, opts).catch(() => {});
+    }
+    return buildStatusPayload(auth);
   };
 
   return {
@@ -433,7 +524,9 @@ export function createScheduler(opts = {}) {
     getConfig,
     updateConfig,
     getStatus,
+    getStatusFast,
     setServerInfo,
+    isDailySyncDue,
     notifyActivity,
     sync,
     renderLocal,
@@ -441,7 +534,6 @@ export function createScheduler(opts = {}) {
     start,
     stop,
     isRunning: () => Boolean(runningPromise),
-    getScheduledForMs: () => scheduledForMs,
   };
 }
 
@@ -452,7 +544,6 @@ export function getSharedRuntime(hostOptions = null) {
     rt = { scheduler, server: null };
     globalThis[GLOBAL_KEY] = rt;
   } else if (hostOptions && typeof hostOptions === "object") {
-    // Merge any updated non-port host options from Magpie load call without overwriting saved port
     const { port: _ephemeralPort, ...nonPort } = hostOptions;
     if (Object.keys(nonPort).length > 0) {
       const loaded = loadConfig(rt.scheduler.paths(), nonPort);

@@ -15,19 +15,32 @@ function makeJsonResponse(status, body) {
   };
 }
 
-test("resolveAuthToken respects priority: secret.json > GITHUB_TOKEN > gh auth token", async () => {
+test("resolveAuthToken respects priority: secret.json > GITHUB_TOKEN > gh auth token > git credential fill", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-hm-auth-"));
   const paths = getStorePaths({ stateDir: tmp, magpieConfigDir: tmp });
   resetGhTokenCache();
 
   try {
-    const rGh = await resolveAuthToken(paths, { env: {}, ghTokenFn: async () => "gho_from_cli_123456" });
+    const rGit = await resolveAuthToken(paths, {
+      env: {},
+      ghTokenFn: async () => "",
+      gitTokenFn: async () => "gho_from_git_cred_5555",
+    });
+    assert.equal(rGit.source, "git");
+    assert.equal(rGit.token, "gho_from_git_cred_5555");
+
+    const rGh = await resolveAuthToken(paths, {
+      env: {},
+      ghTokenFn: async () => "gho_from_cli_123456",
+      gitTokenFn: async () => "gho_from_git_cred_5555",
+    });
     assert.equal(rGh.source, "gh");
     assert.equal(rGh.token, "gho_from_cli_123456");
 
     const rEnv = await resolveAuthToken(paths, {
       env: { GITHUB_TOKEN: "ghp_from_env_987654" },
       ghTokenFn: async () => "gho_from_cli_123456",
+      gitTokenFn: async () => "gho_from_git_cred_5555",
     });
     assert.equal(rEnv.source, "env");
     assert.equal(rEnv.token, "ghp_from_env_987654");
@@ -36,6 +49,7 @@ test("resolveAuthToken respects priority: secret.json > GITHUB_TOKEN > gh auth t
     const rSec = await resolveAuthToken(paths, {
       env: { GITHUB_TOKEN: "ghp_from_env_987654" },
       ghTokenFn: async () => "gho_from_cli_123456",
+      gitTokenFn: async () => "gho_from_git_cred_5555",
     });
     assert.equal(rSec.source, "secret");
     assert.equal(rSec.token, "github_pat_saved_abcdef1234");

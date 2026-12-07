@@ -7,11 +7,12 @@ export const DEFAULT_PORT = 37419;
 export const ALLOWED_PRESETS = ["bento", "magpie"];
 export const ALLOWED_LANGS = ["zh", "en"];
 export const ALLOWED_METRICS = ["tokens", "calls", "cost"];
+export const ALLOWED_SYNC_MODES = ["daily", "manual"];
 export const PROTECTED_BRANCHES = new Set(["main", "master", "output"]);
 export const MAX_LOG_ENTRIES = 30;
 
 export const DEFAULT_CONFIG = Object.freeze({
-  enabled: true,
+  syncMode: "daily", // "daily" (once per local day) | "manual" (explicit sync only)
   repo: "",
   branch: "magpie-heatmap",
   dir: "",
@@ -25,10 +26,6 @@ export const DEFAULT_CONFIG = Object.freeze({
   showUpdated: true,
   showLegend: true,
   weeks: 53,
-  debounceSeconds: 120,
-  minIntervalMinutes: 15,
-  fallbackIntervalMinutes: 60,
-  syncOnStart: true,
   magpieBin: "",
   timezone: "local",
   port: DEFAULT_PORT,
@@ -47,12 +44,12 @@ export function isChildProcessGuard() {
 
 export function normalizeDir(raw) {
   if (typeof raw !== "string") return "";
-  const cleaned = raw
+  return raw
     .replace(/\\/g, "/")
     .split("/")
     .map((s) => s.trim())
-    .filter((s) => s && s !== "." && s !== "..");
-  return cleaned.join("/");
+    .filter((s) => s && s !== "." && s !== "..")
+    .join("/");
 }
 
 export function clampInt(val, min, max, fallback) {
@@ -74,6 +71,14 @@ export function isValidTimezone(tz) {
 export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   const src = raw && typeof raw === "object" ? raw : {};
   const b = { ...DEFAULT_CONFIG, ...(base && typeof base === "object" ? base : {}) };
+
+  let syncMode = ALLOWED_SYNC_MODES.includes(b.syncMode) ? b.syncMode : DEFAULT_CONFIG.syncMode;
+  if (ALLOWED_SYNC_MODES.includes(src.syncMode)) {
+    syncMode = src.syncMode;
+  } else if (src.syncMode === undefined && typeof src.enabled === "boolean") {
+    // Legacy v1.0 config migration: enabled -> daily/manual
+    syncMode = src.enabled ? "daily" : "manual";
+  }
 
   const repo = typeof src.repo === "string" ? src.repo.trim() : b.repo;
   const branch = typeof src.branch === "string" ? src.branch.trim() || DEFAULT_CONFIG.branch : b.branch;
@@ -103,7 +108,7 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
   const timezone = isValidTimezone(tzCandidate) ? tzCandidate : b.timezone;
 
   return {
-    enabled: typeof src.enabled === "boolean" ? src.enabled : Boolean(b.enabled),
+    syncMode,
     repo,
     branch,
     dir,
@@ -117,20 +122,6 @@ export function sanitizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     showUpdated: typeof src.showUpdated === "boolean" ? src.showUpdated : Boolean(b.showUpdated),
     showLegend: typeof src.showLegend === "boolean" ? src.showLegend : Boolean(b.showLegend),
     weeks: clampInt(src.weeks ?? b.weeks, 4, 104, DEFAULT_CONFIG.weeks),
-    debounceSeconds: clampInt(src.debounceSeconds ?? b.debounceSeconds, 5, 3600, DEFAULT_CONFIG.debounceSeconds),
-    minIntervalMinutes: clampInt(
-      src.minIntervalMinutes ?? b.minIntervalMinutes,
-      1,
-      1440,
-      DEFAULT_CONFIG.minIntervalMinutes
-    ),
-    fallbackIntervalMinutes: clampInt(
-      src.fallbackIntervalMinutes ?? b.fallbackIntervalMinutes,
-      5,
-      1440,
-      DEFAULT_CONFIG.fallbackIntervalMinutes
-    ),
-    syncOnStart: typeof src.syncOnStart === "boolean" ? src.syncOnStart : Boolean(b.syncOnStart),
     magpieBin: typeof src.magpieBin === "string" ? src.magpieBin.trim() : b.magpieBin,
     timezone,
     port: clampInt(src.port ?? b.port, 1024, 65535, DEFAULT_PORT),
@@ -174,6 +165,9 @@ export function validateConfigPatch(raw = {}) {
   if (typeof raw.branch === "string" && raw.branch.trim() && !BRANCH_RE.test(raw.branch.trim())) {
     errors.push("Invalid Git branch name.");
   }
+  if (raw.syncMode !== undefined && !ALLOWED_SYNC_MODES.includes(raw.syncMode)) {
+    errors.push(`Invalid syncMode "${raw.syncMode}". Use "daily" or "manual".`);
+  }
   if (typeof raw.timezone === "string" && raw.timezone.trim() && !isValidTimezone(raw.timezone.trim())) {
     errors.push(`Unknown timezone "${raw.timezone.trim()}". Use "local" or an IANA zone like "Asia/Shanghai".`);
   }
@@ -181,11 +175,7 @@ export function validateConfigPatch(raw = {}) {
 }
 
 /**
- * Resolve Magpie's config directory matching yetone/magpie internal/appdir/appdir.go:
- * 1. $MAGPIE_CONFIG_DIR
- * 2. Portable `data/` folder beside magpie executable (when `.portable` or `usage.jsonl` exists)
- * 3. $XDG_CONFIG_HOME/magpie
- * 4. ~/.config/magpie (on all platforms including Windows)
+ * Resolve Magpie's config directory matching yetone/magpie internal/appdir/appdir.go.
  */
 export function resolveMagpieConfigDir(opts = {}) {
   const env = opts.env || process.env;
@@ -222,38 +212,107 @@ export function getStorePaths(opts = {}) {
     stateDir,
     configPath: path.join(stateDir, "config.json"),
     secretPath: path.join(stateDir, "secret.json"),
+    sessionKeyPath: path.join(stateDir, "session.key"),
     statePath: path.join(stateDir, "state.json"),
+    cachePath: path.join(stateDir, "heatmap-cache.json"),
     outDir: path.join(stateDir, "out"),
   };
 }
 
-export function atomicWriteFileSync(filePath, content, options = {}) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: options.mode });
-  try {
-    if (options.mode && process.platform !== "win32") {
-      fs.chmodSync(tmp, options.mode);
-    }
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
+function sleepSync(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // brief spin only used on transient Windows EPERM/EBUSY rename locks
   }
 }
 
-export function readJsonSafe(filePath, fallback) {
+/**
+ * Windows-safe atomic write with optional `.bak` backup and transient rename retry.
+ */
+export function atomicWriteFileSync(filePath, content, options = {}) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  if (options.backup && fs.existsSync(filePath)) {
+    try {
+      const prev = fs.readFileSync(filePath, "utf8");
+      if (prev.trim().length > 0) {
+        fs.writeFileSync(`${filePath}.bak`, prev, { encoding: "utf8", mode: options.mode });
+      }
+    } catch {
+      // best-effort backup
+    }
+  }
+
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, content, { encoding: "utf8", mode: options.mode });
+  if (options.mode && process.platform !== "win32") {
+    try {
+      fs.chmodSync(tmp, options.mode);
+    } catch {
+      // ignore chmod failure on non-POSIX filesystems
+    }
+  }
+
+  let lastErr = null;
+  for (let i = 0; i < 5; i++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err && err.code;
+      if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+        sleepSync(15 * (i + 1));
+        continue;
+      }
+      break;
+    }
+  }
+
+  // Fallback for locked target on Windows where rename-over-existing fails
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : fallback;
+    fs.writeFileSync(filePath, content, { encoding: "utf8", mode: options.mode });
   } catch {
-    return fallback;
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw lastErr;
+  }
+  try {
+    fs.unlinkSync(tmp);
+  } catch {
+    // ignore
+  }
+}
+
+export function readJsonSafe(filePath, fallback, options = {}) {
+  const tryRead = (p) => {
+    try {
+      const raw = fs.readFileSync(p, "utf8");
+      if (!raw.trim()) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const primary = tryRead(filePath);
+  if (primary !== null) return primary;
+  if (options.fallbackBak) {
+    const bak = tryRead(`${filePath}.bak`);
+    if (bak !== null) return bak;
+  }
+  return fallback;
+}
+
+export function getFileMtimeMs(filePath) {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
   }
 }
 
@@ -270,10 +329,31 @@ function stableSortObject(obj) {
   return out;
 }
 
+/**
+ * Persistent local CSRF token so keep-alive sidebar tabs do not break with 403
+ * when Magpie restarts the `magpie-bun` host process.
+ */
+export function loadOrCreateSessionKey(paths) {
+  try {
+    const existing = fs.readFileSync(paths.sessionKeyPath, "utf8").trim();
+    if (existing.length >= 24) return existing;
+  } catch {
+    // create below
+  }
+  const key = crypto.randomBytes(24).toString("base64url");
+  try {
+    atomicWriteFileSync(paths.sessionKeyPath, key + "\n", { mode: 0o600 });
+  } catch {
+    // still usable in memory if directory is read-only
+  }
+  return key;
+}
+
 export function loadState(paths) {
-  const raw = readJsonSafe(paths.statePath, {});
+  const raw = readJsonSafe(paths.statePath, {}, { fallbackBak: true });
   return {
     lastSyncAt: typeof raw.lastSyncAt === "string" ? raw.lastSyncAt : null,
+    lastSyncDate: typeof raw.lastSyncDate === "string" ? raw.lastSyncDate : null,
     lastAttemptAt: typeof raw.lastAttemptAt === "string" ? raw.lastAttemptAt : null,
     lastAttemptMs: typeof raw.lastAttemptMs === "number" ? raw.lastAttemptMs : 0,
     lastCommitSha: typeof raw.lastCommitSha === "string" ? raw.lastCommitSha : null,
@@ -293,7 +373,7 @@ export function saveState(paths, state) {
     ...state,
     logs: Array.isArray(state.logs) ? state.logs.slice(0, MAX_LOG_ENTRIES) : [],
   };
-  atomicWriteFileSync(paths.statePath, JSON.stringify(trimmed, null, 2) + "\n");
+  atomicWriteFileSync(paths.statePath, JSON.stringify(trimmed, null, 2) + "\n", { backup: true });
   return trimmed;
 }
 
@@ -321,27 +401,47 @@ export function appendLog(state, level, message, extra = {}) {
 }
 
 export function loadConfig(paths, hostOptions = null) {
-  const saved = readJsonSafe(paths.configPath, {});
-  let cfg = sanitizeConfig(saved, DEFAULT_CONFIG);
+  const saved = readJsonSafe(paths.configPath, null, { fallbackBak: true });
+  const hadFile = saved !== null;
+  let cfg = sanitizeConfig(saved || {}, DEFAULT_CONFIG);
+  let dirty = false;
 
   if (hostOptions && typeof hostOptions === "object") {
     const { port: hostPort, token: _ignoredSecret, ...rest } = hostOptions;
     const cleaned = {};
     for (const [k, v] of Object.entries(rest)) {
-      if (v !== undefined && v !== null && k in DEFAULT_CONFIG) {
-        cleaned[k] = v;
-      }
+      if (v === undefined || v === null) continue;
+      if (!(k in DEFAULT_CONFIG) && k !== "enabled") continue;
+      // Never overwrite a configured repo with an empty string from host options
+      if (k === "repo" && typeof v === "string" && !v.trim() && cfg.repo) continue;
+      cleaned[k] = v;
     }
+
     const sig = Object.keys(cleaned).length > 0 ? hashObject(stableSortObject(cleaned)) : null;
     if (sig) {
       const state = loadState(paths);
-      if (state.optionsHash !== sig) {
+      const needsRepoHeal =
+        !cfg.repo && typeof cleaned.repo === "string" && cleaned.repo.trim().length > 0;
+      if (!hadFile || state.optionsHash !== sig || needsRepoHeal) {
         cfg = sanitizeConfig(cleaned, cfg);
-        saveConfig(paths, cfg);
+        dirty = true;
         state.optionsHash = sig;
-        saveState(paths, state);
+        try {
+          saveState(paths, state);
+        } catch {
+          // ignore read-only state error
+        }
       }
     }
+
+    if (dirty) {
+      try {
+        saveConfig(paths, cfg);
+      } catch {
+        // ignore read-only config error
+      }
+    }
+
     if (hostPort !== undefined && Number(hostPort) > 0) {
       // Honor Magpie's rewritten port in memory (e.g., ServePages(false)) without mutating saved port
       cfg = { ...cfg, port: clampInt(hostPort, 1, 65535, cfg.port) };
@@ -353,10 +453,9 @@ export function loadConfig(paths, hostOptions = null) {
 
 export function saveConfig(paths, cfg) {
   const clean = sanitizeConfig(cfg, DEFAULT_CONFIG);
-  // Strip any accidental secret fields
   delete clean.token;
   delete clean.githubToken;
-  atomicWriteFileSync(paths.configPath, JSON.stringify(clean, null, 2) + "\n");
+  atomicWriteFileSync(paths.configPath, JSON.stringify(clean, null, 2) + "\n", { backup: true });
   return clean;
 }
 

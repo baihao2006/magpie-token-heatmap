@@ -1,7 +1,8 @@
 <!doctype html>
 <!-- Magpie Token Heatmap sidebar UI: served on 127.0.0.1 (proxied by magpie web).
-     All URLs stay relative so reverse-proxy prefixes resolve cleanly.
-     POST endpoints use text/plain JSON with per-process _csrf to avoid opaque-origin preflights. -->
+     Initial non-secret state is embedded in #hm-init (application/json, non-executable under CSP)
+     so the form hydrates in 0ms and uninitialized inputs can never overwrite config.json.
+     Uses local Git credentials (`gh auth token` / `git credential fill` / GITHUB_TOKEN). -->
 <html lang="zh" data-theme="dark">
 <head>
   <meta charset="utf-8">
@@ -9,6 +10,7 @@
   <meta name="hm-csrf" content="__HM_CSRF_TOKEN__">
   <title>Token 热力图</title>
   <link rel="stylesheet" href="./app.css">
+  <script type="application/json" id="hm-init">__HM_INIT_JSON__</script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -21,12 +23,13 @@
       <div class="actions">
         <button id="uiLangBtn" class="btn btn-ghost" type="button" aria-label="Language">EN</button>
         <button id="uiThemeBtn" class="btn btn-ghost" type="button" aria-label="Theme">☀</button>
-        <button id="refreshBtn" class="btn btn-secondary" type="button" data-i18n="refresh">刷新</button>
-        <button id="syncBtn" class="btn btn-primary" type="button" data-i18n="sync">同步</button>
+        <button id="refreshBtn" class="btn btn-secondary" type="button" data-i18n="refresh" disabled>刷新</button>
+        <button id="syncBtn" class="btn btn-primary" type="button" data-i18n="sync" disabled>同步</button>
       </div>
     </header>
 
     <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+    <div id="authWarn" class="alert" hidden></div>
 
     <section class="card">
       <div class="card-head">
@@ -54,7 +57,7 @@
     <section class="card">
       <div class="card-head">
         <h2 data-i18n="settingsTitle">设置</h2>
-        <button id="saveCfgBtn" class="btn btn-secondary" type="button" data-i18n="save">保存</button>
+        <button id="saveCfgBtn" class="btn btn-secondary" type="button" data-i18n="save" disabled>保存</button>
       </div>
 
       <div class="form-grid">
@@ -65,7 +68,14 @@
           </label>
           <label class="field">
             <span data-i18n="lblBranch">分支</span>
-            <input id="fBranch" type="text" placeholder="magpie-heatmap" autocomplete="off">
+            <input id="fBranch" type="text" value="magpie-heatmap" placeholder="magpie-heatmap" autocomplete="off">
+          </label>
+          <label class="field">
+            <span data-i18n="lblSyncMode">更新</span>
+            <select id="fSyncMode">
+              <option value="daily" data-i18n="modeDaily">每天一次</option>
+              <option value="manual" data-i18n="modeManual">仅手动</option>
+            </select>
           </label>
           <label class="field">
             <span data-i18n="lblPreset">预设</span>
@@ -85,25 +95,10 @@
 
         <div id="branchWarn" class="alert" hidden></div>
 
-        <!-- PAT is stored exclusively in local secret.json (0600 on POSIX) and never echoed back.
-             Falls back to GITHUB_TOKEN / GH_TOKEN and then `gh auth token`. -->
-        <div class="field">
-          <div class="label-row">
-            <span>Token</span>
-            <span id="authState" class="quiet mono"></span>
-          </div>
-          <div class="inline-row">
-            <input id="fToken" type="password" placeholder="PAT" autocomplete="off">
-            <button id="saveTokenBtn" class="btn btn-secondary" type="button" data-i18n="save">保存</button>
-            <button id="clearTokenBtn" class="btn btn-ghost" type="button" data-i18n="clear">清除</button>
-          </div>
-        </div>
-
         <div class="checks-inline">
-          <label class="check"><input id="fEnabled" type="checkbox"><span data-i18n="lblEnabled">自动同步</span></label>
-          <label class="check"><input id="fShowSummary" type="checkbox"><span data-i18n="lblSummary">摘要</span></label>
-          <label class="check"><input id="fShowUpdated" type="checkbox"><span data-i18n="lblUpdated">更新时间</span></label>
-          <label class="check"><input id="fShowLegend" type="checkbox"><span data-i18n="lblLegend">图例</span></label>
+          <label class="check"><input id="fShowSummary" type="checkbox" checked><span data-i18n="lblSummary">摘要</span></label>
+          <label class="check"><input id="fShowUpdated" type="checkbox" checked><span data-i18n="lblUpdated">更新时间</span></label>
+          <label class="check"><input id="fShowLegend" type="checkbox" checked><span data-i18n="lblLegend">图例</span></label>
         </div>
 
         <details class="fold">
@@ -120,7 +115,7 @@
               </label>
               <label class="field">
                 <span data-i18n="lblTz">时区</span>
-                <input id="fTimezone" type="text" placeholder="local">
+                <input id="fTimezone" type="text" value="local" placeholder="local">
               </label>
             </div>
 
@@ -135,21 +130,6 @@
               </label>
             </div>
 
-            <div class="row-3">
-              <label class="field">
-                <span data-i18n="lblDebounce">防抖 (s)</span>
-                <input id="fDebounce" type="number" min="5" max="3600" value="120">
-              </label>
-              <label class="field">
-                <span data-i18n="lblMinInt">冷却 (m)</span>
-                <input id="fMinInt" type="number" min="1" max="1440" value="15">
-              </label>
-              <label class="field">
-                <span data-i18n="lblFallbackInt">轮询 (m)</span>
-                <input id="fFallbackInt" type="number" min="5" max="1440" value="60">
-              </label>
-            </div>
-
             <label class="field">
               <span data-i18n="lblBin">CLI 路径</span>
               <input id="fMagpieBin" type="text">
@@ -157,7 +137,7 @@
 
             <div class="checks-inline">
               <span class="quiet" data-i18n="lblMetrics">导出</span>
-              <label class="check"><input id="mTokens" type="checkbox">Token</label>
+              <label class="check"><input id="mTokens" type="checkbox" checked>Token</label>
               <label class="check"><input id="mCalls" type="checkbox"><span data-i18n="metricCalls">请求</span></label>
               <label class="check"><input id="mCost" type="checkbox"><span data-i18n="metricCost">费用</span></label>
             </div>
@@ -165,10 +145,9 @@
             <!-- forceOrphan keeps the target branch at a single commit via Git Data API.
                  allowFallbackPublish overrides the safety gate for incomplete usage.jsonl fallback. -->
             <div class="checks-inline">
-              <label class="check"><input id="fIncludeCache" type="checkbox"><span data-i18n="lblCache">含缓存</span></label>
-              <label class="check"><input id="fForceOrphan" type="checkbox"><span data-i18n="lblForceOrphan">孤儿分支</span></label>
-              <label class="check"><input id="fWriteReadme" type="checkbox"><span data-i18n="lblWriteReadme">分支 README</span></label>
-              <label class="check"><input id="fSyncOnStart" type="checkbox"><span data-i18n="lblSyncStart">启动同步</span></label>
+              <label class="check"><input id="fIncludeCache" type="checkbox" checked><span data-i18n="lblCache">含缓存</span></label>
+              <label class="check"><input id="fForceOrphan" type="checkbox" checked><span data-i18n="lblForceOrphan">孤儿分支</span></label>
+              <label class="check"><input id="fWriteReadme" type="checkbox" checked><span data-i18n="lblWriteReadme">分支 README</span></label>
               <label class="check"><input id="fAllowFallback" type="checkbox"><span data-i18n="lblFallback">允许降级</span></label>
             </div>
           </div>
@@ -176,7 +155,7 @@
       </div>
     </section>
 
-    <section class="card" id="snippetCard">
+    <section class="card" id="snippetCard" hidden>
       <div class="card-head">
         <h2>README</h2>
         <button id="copySnippetBtn" class="btn btn-secondary" type="button" data-i18n="copy">复制</button>

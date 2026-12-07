@@ -1,7 +1,7 @@
 {
   "name": "magpie-token-heatmap",
-  "version": "1.0.0",
-  "description": "Magpie plugin that renders 53-week dark/light AI token usage heatmap SVGs and auto-syncs them to a dedicated GitHub branch for your profile README.",
+  "version": "1.1.0",
+  "description": "Magpie plugin that renders 53-week dark/light AI token usage heatmap SVGs and syncs them to a dedicated GitHub branch using local Git auth.",
   "type": "module",
   "main": "./src/index.mjs",
   "bin": {
@@ -41,7 +41,6 @@
     "node": ">=18.17.0"
   },
   "magpie": {
-    "hooks": "./src/hooks.mjs",
     "page": {
       "title": "Token Heatmap",
       "titles": {
@@ -51,6 +50,7 @@
       },
       "file": "page/index.html",
       "icon": "page/icon.svg",
+      "keepAlive": true,
       "service": {
         "port": 37419,
         "option": "port"

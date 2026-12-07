@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   clearSavedToken,
   DEFAULT_PORT,
+  loadOrCreateSessionKey,
   validateConfigPatch,
   writeSavedToken,
 } from "./config.mjs";
@@ -26,6 +27,15 @@ const CSP_HEADER = [
   "form-action 'none'",
 ].join("; ");
 
+function escapeJsonForHtml(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 function isLoopbackHost(hostHeader) {
   if (!hostHeader) return true;
   const h = String(hostHeader).trim().toLowerCase();
@@ -44,7 +54,10 @@ function isAllowedOrigin(originHeader) {
     const u = new URL(o);
     return (
       (u.protocol === "http:" || u.protocol === "https:") &&
-      (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]")
+      (u.hostname === "127.0.0.1" ||
+        u.hostname === "localhost" ||
+        u.hostname === "::1" ||
+        u.hostname === "[::1]")
     );
   } catch {
     return false;
@@ -86,7 +99,6 @@ function sendJson(res, status, data, origin) {
     "Content-Security-Policy": CSP_HEADER,
   };
   if (origin === "null") {
-    // Allow sandboxed opaque-origin iframe reads on API responses (GET / HTML intentionally omits ACAO)
     headers["Access-Control-Allow-Origin"] = "null";
   }
   res.writeHead(status, headers);
@@ -105,8 +117,15 @@ function sendText(res, status, contentType, body, extraHeaders = {}) {
   res.end(body);
 }
 
+const uiAssetCache = new Map();
 function readUiAsset(filename) {
-  return fs.readFileSync(path.join(UI_DIR, filename), "utf8");
+  const full = path.join(UI_DIR, filename);
+  const stat = fs.statSync(full);
+  const hit = uiAssetCache.get(filename);
+  if (hit && hit.mtimeMs === stat.mtimeMs) return hit.content;
+  const content = fs.readFileSync(full, "utf8");
+  uiAssetCache.set(filename, { mtimeMs: stat.mtimeMs, content });
+  return content;
 }
 
 function tryListen(server, port) {
@@ -129,7 +148,8 @@ function tryListen(server, port) {
 export async function startServiceServer(scheduler, opts = {}) {
   const parsedPort = opts.port !== undefined && opts.port !== null ? Number(opts.port) : NaN;
   const requestedPort = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : DEFAULT_PORT;
-  const csrfToken = crypto.randomBytes(24).toString("base64url");
+  // Persistent local CSRF key so keep-alive sidebar tabs survive magpie-bun host restarts
+  const csrfToken = opts.csrfToken || loadOrCreateSessionKey(scheduler.paths());
   const retries = typeof opts.retries === "number" ? opts.retries : 5;
   const retryDelayMs = typeof opts.retryDelayMs === "number" ? opts.retryDelayMs : 200;
 
@@ -158,7 +178,6 @@ export async function startServiceServer(scheduler, opts = {}) {
     const pathname = url.pathname;
     const method = (req.method || "GET").toUpperCase();
 
-    // Graceful CORS preflight response for sandboxed opaque origins
     if (method === "OPTIONS") {
       const headers = {
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -174,9 +193,12 @@ export async function startServiceServer(scheduler, opts = {}) {
     }
 
     try {
-      // Static UI shell (NO Access-Control-Allow-Origin so third-party tabs cannot read _csrf)
+      // Static UI shell with embedded initial non-secret state for 0ms hydration (NO ACAO header)
       if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-        const html = readUiAsset("app.html").replace("__HM_CSRF_TOKEN__", csrfToken);
+        const initSnapshot = scheduler.getStatusFast();
+        const html = readUiAsset("app.html")
+          .replace("__HM_CSRF_TOKEN__", csrfToken)
+          .replace("__HM_INIT_JSON__", escapeJsonForHtml(initSnapshot));
         sendText(res, 200, "text/html; charset=utf-8", html);
         return;
       }
@@ -189,7 +211,6 @@ export async function startServiceServer(scheduler, opts = {}) {
         return;
       }
 
-      // Live SVG preview
       if (method === "GET" && pathname === "/api/preview") {
         const theme = url.searchParams.get("theme") === "light" ? "light" : "dark";
         const metric = url.searchParams.get("metric") || "tokens";
@@ -218,15 +239,16 @@ export async function startServiceServer(scheduler, opts = {}) {
         });
         const extra = {
           "X-Magpie-Source-Mode": result.meta.sourceMode || "unknown",
+          "X-Magpie-Cached": result.cached ? "1" : "0",
         };
         if (origin === "null") extra["Access-Control-Allow-Origin"] = "null";
         sendText(res, 200, "image/svg+xml; charset=utf-8", result.svg, extra);
         return;
       }
 
-      // Read status + config (never includes raw PAT)
       if (method === "GET" && pathname === "/api/status") {
-        const status = await scheduler.getStatus();
+        const fast = url.searchParams.get("fast") === "1";
+        const status = await scheduler.getStatus({ fast });
         sendJson(res, 200, status, origin);
         return;
       }
@@ -236,8 +258,10 @@ export async function startServiceServer(scheduler, opts = {}) {
         return;
       }
 
-      // Mutating POST routes require valid per-process CSRF token
-      if (method === "POST" && (pathname === "/api/config" || pathname === "/api/token" || pathname === "/api/sync")) {
+      if (
+        method === "POST" &&
+        (pathname === "/api/config" || pathname === "/api/token" || pathname === "/api/sync")
+      ) {
         const raw = await readBodyText(req);
         let body = {};
         if (raw.trim()) {
@@ -249,10 +273,15 @@ export async function startServiceServer(scheduler, opts = {}) {
           }
         }
         if (!verifyCsrf(req, body)) {
-          sendJson(res, 403, { ok: false, error: "Invalid or missing CSRF token. Reload the page and retry." }, origin);
+          sendJson(
+            res,
+            403,
+            { ok: false, error: "Invalid or missing CSRF token. Reload the page and retry." },
+            origin
+          );
           return;
         }
-        const { _csrf: _drop, ...payload } = body;
+        const { _csrf: _drop, _allowClearRepo: allowClearRepo, ...payload } = body;
 
         if (pathname === "/api/config") {
           const errors = validateConfigPatch(payload);
@@ -260,8 +289,18 @@ export async function startServiceServer(scheduler, opts = {}) {
             sendJson(res, 400, { ok: false, error: errors.join(" ") }, origin);
             return;
           }
+          // Guard against accidental blank-form wipe of an already saved repo
+          const current = scheduler.getConfig();
+          if (
+            current.repo &&
+            typeof payload.repo === "string" &&
+            payload.repo.trim() === "" &&
+            allowClearRepo !== true
+          ) {
+            delete payload.repo;
+          }
           const updated = scheduler.updateConfig(payload);
-          const status = await scheduler.getStatus();
+          const status = scheduler.getStatusFast();
           sendJson(res, 200, { ok: true, config: updated, status }, origin);
           return;
         }
@@ -291,7 +330,7 @@ export async function startServiceServer(scheduler, opts = {}) {
             force: payload.force !== false,
             allowFallback: Boolean(payload.allowFallback),
           });
-          const status = await scheduler.getStatus();
+          const status = scheduler.getStatusFast();
           sendJson(res, result.ok ? 200 : 500, { ...result, syncStatus: result.status, status }, origin);
           return;
         }
@@ -315,7 +354,6 @@ export async function startServiceServer(scheduler, opts = {}) {
 
   let fallback = false;
   if (!bound.ok) {
-    // Never hang Magpie's plugin host on a busy port; fall back to an ephemeral loopback port
     fallback = true;
     bound = await tryListen(server, 0);
   }
@@ -325,7 +363,7 @@ export async function startServiceServer(scheduler, opts = {}) {
 
   if (fallback && actualPort) {
     console.warn(
-      `[magpie-token-heatmap] Port ${requestedPort} was busy; fallback server listening on 127.0.0.1:${actualPort}. Set plugin option "port" to match if the sidebar page cannot connect.`
+      `[magpie-token-heatmap] Port ${requestedPort} was busy; fallback server listening on 127.0.0.1:${actualPort}.`
     );
   }
 
