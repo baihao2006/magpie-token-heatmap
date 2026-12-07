@@ -1,6 +1,30 @@
 import crypto from "node:crypto";
 
 const DAY_MS = 86_400_000;
+const RECENT_MODELS_DAYS = 7;
+const TOP_MODELS_LIMIT = 3;
+
+/**
+ * Normalize raw model names for privacy and consistent cross-provider grouping:
+ * - strips XML-illegal control characters
+ * - strips trailing ` @ <account>` annotations if ever present
+ * - strips leading `provider/` or `org/` path prefixes so upstream provider names never leak
+ * - lowercases for deterministic merging (e.g. `GLM-5.3` + `z-ai/glm-5.3` -> `glm-5.3`)
+ */
+export function normalizeModelName(raw) {
+  if (typeof raw !== "string") return "";
+  let s = raw.replace(/[\x00-\x1f\x7f]+/g, "").trim();
+  if (!s) return "";
+  const atIdx = s.indexOf(" @ ");
+  if (atIdx > 0) {
+    s = s.slice(0, atIdx).trim();
+  }
+  const slashIdx = s.lastIndexOf("/");
+  if (slashIdx >= 0) {
+    s = s.slice(slashIdx + 1).trim();
+  }
+  return s.toLowerCase();
+}
 
 export function makeDateFormatter(timezone = "local") {
   if (!timezone || timezone === "local") {
@@ -134,11 +158,19 @@ export function createDayAccumulator(opts = {}) {
   const fmtDate = makeDateFormatter(timezone);
   const todayIso = fmtDate(now);
   const range = computeHeatmapRange(todayIso, weeks);
+  // Matches `magpie usage --csv 7d`: 7 calendar days ending on todayIso (inclusive)
+  const recent7From = toIsoDateUtc(
+    new Date(range.endDate.getTime() - (RECENT_MODELS_DAYS - 1) * DAY_MS)
+  );
 
   let map = new Map();
+  let modelMap7d = new Map();
+  let recent7TotalTokens = 0;
 
   const reset = () => {
     map = new Map();
+    modelMap7d = new Map();
+    recent7TotalTokens = 0;
   };
 
   const add = (rec) => {
@@ -147,20 +179,39 @@ export function createDayAccumulator(opts = {}) {
     const ms = parsed.getTime();
     if (!Number.isFinite(ms)) return;
     const dayIso = fmtDate(parsed);
-    if (dayIso < range.from || dayIso > range.to) return;
+    const inHeatmap = dayIso >= range.from && dayIso <= range.to;
+    const inRecent7 = dayIso >= recent7From && dayIso <= range.to;
+    if (!inHeatmap && !inRecent7) return;
 
-    let entry = map.get(dayIso);
-    if (!entry) {
-      entry = { date: dayIso, calls: 0, tokens: 0, cost: 0 };
-      map.set(dayIso, entry);
-    }
-    entry.calls += 1;
     const toks =
       (rec.input || 0) +
       (rec.output || 0) +
       (includeCache ? (rec.cacheRead || 0) + (rec.cacheWrite || 0) : 0);
-    entry.tokens += toks;
-    entry.cost += rec.cost || 0;
+
+    if (inHeatmap) {
+      let entry = map.get(dayIso);
+      if (!entry) {
+        entry = { date: dayIso, calls: 0, tokens: 0, cost: 0 };
+        map.set(dayIso, entry);
+      }
+      entry.calls += 1;
+      entry.tokens += toks;
+      entry.cost += rec.cost || 0;
+    }
+
+    if (inRecent7) {
+      recent7TotalTokens += toks;
+      const modelKey = normalizeModelName(rec.model);
+      if (modelKey) {
+        let mEntry = modelMap7d.get(modelKey);
+        if (!mEntry) {
+          mEntry = { model: modelKey, tokens: 0, calls: 0 };
+          modelMap7d.set(modelKey, mEntry);
+        }
+        mEntry.tokens += toks;
+        mEntry.calls += 1;
+      }
+    }
   };
 
   const finalize = () => {
@@ -237,6 +288,17 @@ export function createDayAccumulator(opts = {}) {
       cost: buildMetricStats("cost"),
     };
 
+    const topModels = [...modelMap7d.values()]
+      .filter((m) => m.tokens > 0)
+      .sort(
+        (a, b) =>
+          b.tokens - a.tokens ||
+          b.calls - a.calls ||
+          (a.model < b.model ? -1 : a.model > b.model ? 1 : 0)
+      )
+      .slice(0, TOP_MODELS_LIMIT)
+      .map((m) => ({ model: m.model, tokens: m.tokens }));
+
     return {
       from: range.from,
       to: range.to,
@@ -247,6 +309,12 @@ export function createDayAccumulator(opts = {}) {
       updatedLabel: formatUpdatedTimestamp(now, timezone),
       days,
       statsByMetric,
+      topModels7d: {
+        from: recent7From,
+        to: range.to,
+        totalTokens: recent7TotalTokens,
+        models: topModels,
+      },
     };
   };
 
@@ -279,6 +347,7 @@ export function computeDataHash(heatmap, cfg) {
       showSummary: cfg.showSummary,
       showUpdated: cfg.showUpdated,
       showLegend: cfg.showLegend,
+      showTopModels: Boolean(cfg.showTopModels),
       weeks: cfg.weeks,
       dir: cfg.dir,
       branch: cfg.branch,
@@ -286,5 +355,16 @@ export function computeDataHash(heatmap, cfg) {
       writeBranchReadme: cfg.writeBranchReadme,
     },
   };
+  if (cfg.showTopModels) {
+    const tm = heatmap.topModels7d;
+    payload.topModels7d = tm
+      ? {
+          from: tm.from || "",
+          to: tm.to || "",
+          totalTokens: Number(tm.totalTokens) || 0,
+          models: Array.isArray(tm.models) ? tm.models.map((m) => [m.model, m.tokens]) : [],
+        }
+      : null;
+  }
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }

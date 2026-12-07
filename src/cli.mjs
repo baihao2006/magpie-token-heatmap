@@ -69,6 +69,7 @@ Common flags:
   --allow-fallback         Allow publishing degraded usage.jsonl fallback
   --show-summary true|false
   --show-updated true|false
+  --show-top-models true|false
   --include-cache true|false
   --json                   Output JSON
   --port N                 Port for \`serve\` (default: 37419)
@@ -103,6 +104,7 @@ function buildPatchFromFlags(flags) {
     ["show-summary", "showSummary"],
     ["show-updated", "showUpdated"],
     ["show-legend", "showLegend"],
+    ["show-top-models", "showTopModels"],
     ["include-cache", "includeCache"],
     ["force-orphan", "forceOrphan"],
     ["allow-fallback", "allowFallbackPublish"],

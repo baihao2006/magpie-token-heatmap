@@ -60,6 +60,7 @@ test("parseCsvStream parses BOM, skips leading non-header noise, filters rejecte
   assert.equal(meta.acceptedRows, 2);
   assert.deepEqual(records[0], {
     time: "2026-12-07T01:00:00+08:00",
+    model: "",
     input: 100,
     output: 50,
     cacheRead: 200,
@@ -70,13 +71,28 @@ test("parseCsvStream parses BOM, skips leading non-header noise, filters rejecte
   assert.equal(records[1].cacheRead, 400);
 });
 
+test("parseCsvStream extracts normalized model, falls back to served_model, and ignores requested_model", async () => {
+  const csv = [
+    "time,requested_model,provider,model,served_model,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,cost_usd,status,source,rejected",
+    "2026-12-07T01:00:00+08:00,group/secret-route,workbuddy,z-ai/GLM-5.3,GLM-5.3-served,100,20,0,0,0,200,,false",
+    "2026-12-07T01:05:00+08:00,group/secret-route,workbuddy,,Step-5,50,10,0,0,0,200,,false",
+    "2026-12-07T01:10:00+08:00,group/secret-route,workbuddy,,,30,5,0,0,0,200,,false",
+  ].join("\n");
+  const records = [];
+  await parseCsvStream(Readable.from([csv]), (r) => records.push(r));
+  assert.deepEqual(
+    records.map((r) => r.model),
+    ["glm-5.3", "step-5", ""]
+  );
+});
+
 test("collectFromJsonl reads valid lines, skips corrupt/probe/rejected lines, marks jsonl-fallback", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-hm-jsonl-"));
   const file = path.join(dir, "usage.jsonl");
   fs.writeFileSync(
     file,
     [
-      JSON.stringify({ t: "2026-12-07T01:00:00+08:00", provider: "trae", in: 120, out: 80, cache_read: 50, cache_write: 10, status: 200 }),
+      JSON.stringify({ t: "2026-12-07T01:00:00+08:00", provider: "trae", model: "trae-cn/Kimi-K3", in: 120, out: 80, cache_read: 50, cache_write: 10, status: 200 }),
       "{broken json",
       JSON.stringify({ t: "2026-12-07T01:01:00+08:00", provider: "trae", in: 10, out: 10, status: 200, source: "probe" }),
       JSON.stringify({ t: "2026-12-07T01:02:00+08:00", provider: "", in: 10, out: 10, status: 401 }),
@@ -92,6 +108,7 @@ test("collectFromJsonl reads valid lines, skips corrupt/probe/rejected lines, ma
     assert.equal(meta.skippedRows, 3);
     assert.deepEqual(out[0], {
       time: "2026-12-07T01:00:00+08:00",
+      model: "kimi-k3",
       input: 120,
       output: 80,
       cacheRead: 50,

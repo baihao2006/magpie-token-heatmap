@@ -225,6 +225,10 @@ export async function startServiceServer(scheduler, opts = {}) {
         const showLegend = url.searchParams.has("showLegend")
           ? url.searchParams.get("showLegend") !== "0" && url.searchParams.get("showLegend") !== "false"
           : undefined;
+        const showTopModels = url.searchParams.has("showTopModels")
+          ? url.searchParams.get("showTopModels") !== "0" &&
+            url.searchParams.get("showTopModels") !== "false"
+          : undefined;
         const refresh = url.searchParams.get("refresh") === "1";
 
         const result = await scheduler.renderPreviewSvg({
@@ -235,6 +239,7 @@ export async function startServiceServer(scheduler, opts = {}) {
           showSummary,
           showUpdated,
           showLegend,
+          showTopModels,
           refresh,
         });
         const extra = {

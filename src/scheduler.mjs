@@ -20,6 +20,7 @@ import { getAuthStatus, peekAuthStatus, publishBundle } from "./publisher.mjs";
 import { renderArtifactBundle, renderHeatmapSvg, svgFilename } from "./renderer.mjs";
 
 const GLOBAL_KEY = "__magpieTokenHeatmapRuntime";
+const CACHE_SCHEMA_VERSION = 2; // v2 adds topModels7d (last 7 days top 3 models)
 const MEMORY_CACHE_TTL_MS = 30 * 60_000; // 30 min in-memory preview cache
 const DAILY_CHECK_INTERVAL_MS = 30 * 60_000; // lightweight date check every 30 min (no subprocess until day changes)
 const STARTUP_DELAY_MS = 30_000; // calm startup delay
@@ -86,7 +87,15 @@ export function createScheduler(opts = {}) {
 
   const readDiskHeatmapCache = (key) => {
     const raw = readJsonSafe(paths.cachePath, null);
-    if (!raw || raw.v !== 1 || raw.key !== key || !raw.heatmap || !Array.isArray(raw.heatmap.days)) {
+    if (
+      !raw ||
+      raw.v !== CACHE_SCHEMA_VERSION ||
+      raw.key !== key ||
+      !raw.heatmap ||
+      !Array.isArray(raw.heatmap.days) ||
+      !raw.heatmap.topModels7d ||
+      !Array.isArray(raw.heatmap.topModels7d.models)
+    ) {
       return null;
     }
     return {
@@ -100,7 +109,7 @@ export function createScheduler(opts = {}) {
     try {
       atomicWriteFileSync(
         paths.cachePath,
-        JSON.stringify({ v: 1, key, savedAt: Date.now(), heatmap, meta })
+        JSON.stringify({ v: CACHE_SCHEMA_VERSION, key, savedAt: Date.now(), heatmap, meta })
       );
     } catch {
       // best-effort preview cache
@@ -252,6 +261,10 @@ export function createScheduler(opts = {}) {
       params.showUpdated !== undefined ? Boolean(params.showUpdated) : config.showUpdated;
     const showLegend =
       params.showLegend !== undefined ? Boolean(params.showLegend) : config.showLegend;
+    const showTopModels =
+      params.showTopModels !== undefined
+        ? Boolean(params.showTopModels)
+        : Boolean(config.showTopModels);
 
     const { heatmap, meta, cached } = await collectAndAggregate(config, {
       useCache: !params.refresh,
@@ -266,6 +279,7 @@ export function createScheduler(opts = {}) {
       showSummary,
       showUpdated,
       showLegend,
+      showTopModels,
     });
     return { svg, heatmap, meta, cached, filename: svgFilename(metric, theme) };
   };
@@ -546,8 +560,13 @@ export function getSharedRuntime(hostOptions = null) {
   } else if (hostOptions && typeof hostOptions === "object") {
     const { port: _ephemeralPort, ...nonPort } = hostOptions;
     if (Object.keys(nonPort).length > 0) {
+      const prev = rt.scheduler.getConfig();
       const loaded = loadConfig(rt.scheduler.paths(), nonPort);
-      rt.scheduler.updateConfig(loaded);
+      const { port: _p1, ...prevRest } = prev;
+      const { port: _p2, ...nextRest } = loaded;
+      if (JSON.stringify(prevRest) !== JSON.stringify(nextRest)) {
+        rt.scheduler.updateConfig(nextRest);
+      }
     }
   }
   return rt;

@@ -39,6 +39,7 @@
       lblSummary: "摘要",
       lblUpdated: "更新时间",
       lblLegend: "图例",
+      lblTopModels: "近 7 天 Top 3 模型",
       advanced: "高级",
       lblDir: "目录",
       lblWeeks: "周数",
@@ -89,6 +90,7 @@
       lblSummary: "Summary",
       lblUpdated: "Updated time",
       lblLegend: "Legend",
+      lblTopModels: "7D top 3 models",
       advanced: "Advanced",
       lblDir: "Directory",
       lblWeeks: "Weeks",
@@ -207,6 +209,7 @@
       showSummary: $("fShowSummary").checked,
       showUpdated: $("fShowUpdated").checked,
       showLegend: $("fShowLegend").checked,
+      showTopModels: $("fShowTopModels").checked,
       allowFallbackPublish: $("fAllowFallback").checked,
       timezone: $("fTimezone").value.trim() || "local",
       magpieBin: $("fMagpieBin").value.trim(),
@@ -234,6 +237,7 @@
     $("fShowSummary").checked = cfg.showSummary !== false;
     $("fShowUpdated").checked = cfg.showUpdated !== false;
     $("fShowLegend").checked = cfg.showLegend !== false;
+    $("fShowTopModels").checked = Boolean(cfg.showTopModels);
     $("fAllowFallback").checked = Boolean(cfg.allowFallbackPublish);
     $("fTimezone").value = cfg.timezone || "local";
     $("fMagpieBin").value = cfg.magpieBin || "";
@@ -281,15 +285,28 @@
   }
 
   function loadImg(imgEl, wrapEl, src) {
+    if (typeof imgEl._cancelLoad === "function") {
+      imgEl._cancelLoad();
+    }
     return new Promise((resolve) => {
+      let settled = false;
       wrapEl.classList.add("loading");
-      const done = (ok) => {
-        wrapEl.classList.remove("loading");
-        if (ok) imgEl.classList.add("ready");
+      const done = (ok, cancelled) => {
+        if (settled) return;
+        settled = true;
+        imgEl._cancelLoad = null;
+        if (!cancelled) {
+          wrapEl.classList.remove("loading");
+          if (ok) {
+            wrapEl.classList.add("loaded");
+            imgEl.classList.add("ready");
+          }
+        }
         resolve(ok);
       };
-      imgEl.onload = () => done(true);
-      imgEl.onerror = () => done(false);
+      imgEl._cancelLoad = () => done(false, true);
+      imgEl.onload = () => done(true, false);
+      imgEl.onerror = () => done(false, false);
       imgEl.src = src;
     });
   }
@@ -300,13 +317,18 @@
     const showSummary = $("fShowSummary").checked ? "1" : "0";
     const showUpdated = $("fShowUpdated").checked ? "1" : "0";
     const showLegend = $("fShowLegend").checked ? "1" : "0";
+    const showTopModels = $("fShowTopModels").checked ? "1" : "0";
     const stamp = Date.now();
-    const common = `metric=${encodeURIComponent(previewMetric)}&preset=${encodeURIComponent(preset)}&lang=${encodeURIComponent(lang)}&showSummary=${showSummary}&showUpdated=${showUpdated}&showLegend=${showLegend}&_=${stamp}`;
+    const common = `metric=${encodeURIComponent(previewMetric)}&preset=${encodeURIComponent(preset)}&lang=${encodeURIComponent(lang)}&showSummary=${showSummary}&showUpdated=${showUpdated}&showLegend=${showLegend}&showTopModels=${showTopModels}&_=${stamp}`;
 
     const showDark = previewTheme !== "light";
     const showLight = previewTheme !== "dark";
-    $("previewDarkWrap").hidden = !showDark;
-    $("previewLightWrap").hidden = !showLight;
+    const darkWrap = $("previewDarkWrap");
+    const lightWrap = $("previewLightWrap");
+    darkWrap.classList.toggle("tall", showTopModels === "1");
+    lightWrap.classList.toggle("tall", showTopModels === "1");
+    darkWrap.hidden = !showDark;
+    lightWrap.hidden = !showLight;
     updateSnippet();
 
     const btn = $("refreshBtn");
@@ -319,15 +341,15 @@
       const tasks = [];
       // On explicit refresh, pass refresh=1 on the first image; server coalesces the single CLI scan
       if (showDark) {
-        tasks.push(loadImg($("previewDark"), $("previewDarkWrap"), `./api/preview?theme=dark${refresh ? "&refresh=1" : ""}&${common}`));
+        tasks.push(loadImg($("previewDark"), darkWrap, `./api/preview?theme=dark${refresh ? "&refresh=1" : ""}&${common}`));
       }
       if (showLight) {
-        tasks.push(loadImg($("previewLight"), $("previewLightWrap"), `./api/preview?theme=light${refresh && !showDark ? "&refresh=1" : ""}&${common}`));
+        tasks.push(loadImg($("previewLight"), lightWrap, `./api/preview?theme=light${refresh && !showDark ? "&refresh=1" : ""}&${common}`));
       }
-      await Promise.all(tasks);
-      if (refresh && showDark && showLight) {
+      const results = await Promise.all(tasks);
+      if (refresh && showDark && showLight && results[0] && previewTheme === "both") {
         // Re-fetch light from the just-refreshed memory cache (< 2ms) so both show identical timestamp
-        await loadImg($("previewLight"), $("previewLightWrap"), `./api/preview?theme=light&${common}&r=1`);
+        await loadImg($("previewLight"), lightWrap, `./api/preview?theme=light&${common}&r=1`);
       }
     } finally {
       if (refresh && formReady) {
@@ -469,10 +491,12 @@
   const formIds = [
     "fRepo", "fBranch", "fDir", "fSyncMode", "fPreset", "fLang", "fWeeks",
     "fTimezone", "fTitle", "fSubtitle", "fMagpieBin", "mTokens", "mCalls", "mCost",
-    "fIncludeCache", "fShowSummary", "fShowUpdated", "fShowLegend",
+    "fIncludeCache", "fShowSummary", "fShowUpdated", "fShowLegend", "fShowTopModels",
     "fForceOrphan", "fWriteReadme", "fAllowFallback",
   ];
-  const instantPreviewIds = new Set(["fPreset", "fLang", "fShowSummary", "fShowUpdated", "fShowLegend"]);
+  const instantPreviewIds = new Set([
+    "fPreset", "fLang", "fShowSummary", "fShowUpdated", "fShowLegend", "fShowTopModels",
+  ]);
   const snippetIds = new Set(["fRepo", "fBranch", "fDir", "fForceOrphan"]);
 
   for (const id of formIds) {

@@ -5,6 +5,7 @@ import {
   computeHeatmapRange,
   computeLevelClassifier,
   createDayAccumulator,
+  normalizeModelName,
   parseIsoDate,
 } from "../src/aggregator.mjs";
 import { DEFAULT_CONFIG } from "../src/config.mjs";
@@ -106,5 +107,77 @@ test("computeDataHash ignores wall-clock generatedAt/updatedLabel but reflects d
   assert.notEqual(
     computeDataHash(h1, { ...DEFAULT_CONFIG, preset: "bento" }),
     computeDataHash(h1, { ...DEFAULT_CONFIG, preset: "magpie" })
+  );
+});
+
+test("normalizeModelName strips provider prefixes, accounts, control chars, and lowercases", () => {
+  assert.equal(normalizeModelName("z-ai/GLM-5.3"), "glm-5.3");
+  assert.equal(normalizeModelName("cline-pass/deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+  assert.equal(normalizeModelName("a/b/Step-5 @ user123"), "step-5");
+  assert.equal(normalizeModelName("gpt-6\u0000\r\n"), "gpt-6");
+  assert.equal(normalizeModelName("provider/"), "");
+  assert.equal(normalizeModelName("   "), "");
+  assert.equal(normalizeModelName(null), "");
+});
+
+test("createDayAccumulator computes exact 7-day top 3 models, respects includeCache & reset()", () => {
+  const now = new Date("2026-12-07T18:00:00+08:00");
+  const acc = createDayAccumulator({ weeks: 4, includeCache: true, timezone: "Asia/Shanghai", now });
+
+  // Stale partial rows before reset() must not survive into topModels7d
+  acc.add({ time: "2026-12-07T01:00:00+08:00", model: "ghost-model", input: 999_999, output: 0 });
+  acc.reset();
+
+  const rows = [
+    // Outside 7-day window (2026-11-30 is 8 days ago) -> ignored for topModels7d
+    { time: "2026-11-30T23:59:00+08:00", model: "old-giant", input: 9_000_000, output: 0 },
+    // Future date -> ignored
+    { time: "2026-12-08T00:01:00+08:00", model: "future-model", input: 9_000_000, output: 0 },
+    // Boundary start day (2026-12-01) -> included
+    { time: "2026-12-01T00:01:00+08:00", model: "z-ai/GLM-5.3", input: 100, output: 0, cacheRead: 400 },
+    { time: "2026-12-05T12:00:00+08:00", model: "glm-5.3", input: 200, output: 0 }, // merged -> 700
+    // #1 model
+    { time: "2026-12-07T10:00:00+08:00", model: "gemini-4-neon", input: 1000, output: 500 }, // 1500
+    // Tied at 700 tokens, but 1 call vs glm-5.3's 2 calls -> ranks below glm-5.3
+    { time: "2026-12-06T10:00:00+08:00", model: "alpha-model", input: 700, output: 0 },
+    // 4th model -> excluded from top 3 but included in totalTokens
+    { time: "2026-12-06T11:00:00+08:00", model: "fourth-model", input: 100, output: 0 },
+    // Empty model -> excluded from top 3 but included in totalTokens
+    { time: "2026-12-06T12:00:00+08:00", model: "", input: 50, output: 0 },
+    // Zero-token model -> excluded
+    { time: "2026-12-06T13:00:00+08:00", model: "zero-model", input: 0, output: 0 },
+  ];
+  for (const r of rows) acc.add(r);
+
+  const hm = acc.finalize();
+  assert.equal(hm.topModels7d.from, "2026-12-01");
+  assert.equal(hm.topModels7d.to, "2026-12-07");
+  assert.equal(hm.topModels7d.totalTokens, 3050);
+  assert.deepEqual(hm.topModels7d.models, [
+    { model: "gemini-4-neon", tokens: 1500 },
+    { model: "glm-5.3", tokens: 700 },
+    { model: "alpha-model", tokens: 700 },
+  ]);
+
+  // Same daily total with different model split: affects hash ONLY when showTopModels is true
+  const makeSplit = (mA, mB) => {
+    const a = createDayAccumulator({ weeks: 4, timezone: "UTC", now: new Date("2026-12-07T12:00:00Z") });
+    a.add({ time: "2026-12-07T01:00:00Z", model: mA, input: 600, output: 0 });
+    a.add({ time: "2026-12-07T02:00:00Z", model: mB, input: 400, output: 0 });
+    return a.finalize();
+  };
+  const s1 = makeSplit("model-a", "model-b");
+  const s2 = makeSplit("model-x", "model-y");
+  assert.equal(
+    computeDataHash(s1, { ...DEFAULT_CONFIG, showTopModels: false }),
+    computeDataHash(s2, { ...DEFAULT_CONFIG, showTopModels: false })
+  );
+  assert.notEqual(
+    computeDataHash(s1, { ...DEFAULT_CONFIG, showTopModels: true }),
+    computeDataHash(s2, { ...DEFAULT_CONFIG, showTopModels: true })
+  );
+  assert.notEqual(
+    computeDataHash(s1, { ...DEFAULT_CONFIG, showTopModels: false }),
+    computeDataHash(s1, { ...DEFAULT_CONFIG, showTopModels: true })
   );
 });

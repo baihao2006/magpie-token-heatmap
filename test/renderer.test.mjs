@@ -134,3 +134,62 @@ test("renderArtifactBundle respects dir prefix and never overwrites root README 
     "assets/heatmap/heatmap-light.svg",
   ]);
 });
+
+test("renderHeatmapSvg optional showTopModels renders top 3 strip, escapes/truncates safely, and handles empty data", () => {
+  const acc = createDayAccumulator({
+    weeks: 53,
+    timezone: "Asia/Shanghai",
+    now: new Date("2026-12-07T12:00:00+08:00"),
+  });
+  const longSpecial = "super-extremely-long-model-name-with-&-and-<tag>-1234567890";
+  acc.add({ time: "2026-12-07T10:00:00+08:00", model: "gemini-4-neon", input: 230_900_000, output: 0, cost: 99 });
+  acc.add({ time: "2026-12-06T10:00:00+08:00", model: longSpecial, input: 200_000_000, output: 0, cost: 50 });
+  acc.add({ time: "2026-12-02T10:00:00+08:00", model: "step-5", input: 100_000_000, output: 0, cost: 10 });
+  acc.add({ time: "2026-12-01T10:00:00+08:00", model: "hidden-4th", input: 50_000_000, output: 0, cost: 5 });
+  const hm = acc.finalize();
+
+  const offSvg = renderHeatmapSvg(hm, { preset: "bento", theme: "dark", lang: "zh", showTopModels: false });
+  assert.ok(!offSvg.includes("近 7 天"));
+  assert.ok(!offSvg.includes("gemini-4-neon"));
+
+  const onZh = renderHeatmapSvg(hm, { preset: "bento", theme: "dark", lang: "zh", showTopModels: true });
+  assert.ok(onZh.includes("近 7 天"));
+  assert.ok(onZh.includes("gemini-4-neon"));
+  assert.ok(onZh.includes("231M"));
+  assert.ok(onZh.includes("step-5"));
+  assert.ok(onZh.includes("100M"));
+  assert.ok(!onZh.includes("hidden-4th"));
+  assert.ok(!onZh.includes("$"));
+  // Truncated with ellipsis and properly XML-escaped (no raw unescaped `<tag>`)
+  assert.ok(onZh.includes("…"));
+  assert.ok(!onZh.includes("<tag>"));
+  assert.ok(onZh.includes("&lt;tag&gt;")); // full escaped name inside <title>
+
+  // Height grows cleanly when enabled
+  const hOff = Number(offSvg.match(/height="(\d+)"/)?.[1]);
+  const hOn = Number(onZh.match(/height="(\d+)"/)?.[1]);
+  assert.ok(hOn > hOff);
+
+  // Calls card adds `tok` unit so token counts are unambiguous
+  const onCalls = renderHeatmapSvg(hm, {
+    preset: "magpie",
+    theme: "light",
+    lang: "en",
+    metric: "calls",
+    showUpdated: false,
+    showLegend: false,
+    showTopModels: true,
+  });
+  assert.ok(onCalls.includes(">7D<"));
+  assert.ok(onCalls.includes("231M tok"));
+
+  // Legacy heatmap missing topModels7d never throws and displays no-data message
+  const legacy = { ...hm, topModels7d: undefined };
+  const emptySvg = renderHeatmapSvg(legacy, { lang: "en", showTopModels: true });
+  assert.ok(emptySvg.includes("No usage"));
+
+  // renderArtifactBundle forwards cfg.showTopModels
+  const bundle = renderArtifactBundle(hm, { ...DEFAULT_CONFIG, repo: "u/r", showTopModels: true });
+  assert.ok(bundle.get("heatmap-dark.svg").includes("gemini-4-neon"));
+  assert.ok(bundle.get("heatmap-light.svg").includes("step-5"));
+});

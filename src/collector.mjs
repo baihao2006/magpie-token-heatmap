@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { normalizeModelName } from "./aggregator.mjs";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -211,6 +212,8 @@ export async function parseCsvStream(readable, onRecord) {
       idx = {
         time: map.get("time") ?? -1,
         provider: map.get("provider") ?? -1,
+        model: map.get("model") ?? -1,
+        servedModel: map.get("served_model") ?? -1,
         input: map.get("input_tokens") ?? -1,
         output: map.get("output_tokens") ?? -1,
         cacheWrite: map.get("cache_write_tokens") ?? -1,
@@ -239,8 +242,14 @@ export async function parseCsvStream(readable, onRecord) {
       return;
     }
 
+    // Intentionally never read requested_model so user routing/group names never leak
+    const rawModel =
+      (idx.model >= 0 ? (fields[idx.model] || "").trim() : "") ||
+      (idx.servedModel >= 0 ? (fields[idx.servedModel] || "").trim() : "");
+
     onRecord({
       time,
+      model: normalizeModelName(rawModel),
       input: idx.input >= 0 ? parseIntSafe(fields[idx.input]) : 0,
       output: idx.output >= 0 ? parseIntSafe(fields[idx.output]) : 0,
       cacheRead: idx.cacheRead >= 0 ? parseIntSafe(fields[idx.cacheRead]) : 0,
@@ -376,6 +385,7 @@ export async function collectFromJsonl(filePath, onRecord) {
       }
       onRecord({
         time: obj.t,
+        model: normalizeModelName(typeof obj.model === "string" ? obj.model : ""),
         input: parseIntSafe(obj.in),
         output: parseIntSafe(obj.out),
         cacheRead: parseIntSafe(obj.cache_read),

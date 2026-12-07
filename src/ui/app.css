@@ -35,6 +35,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -244,8 +248,15 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  aspect-ratio: 880 / 212;
   overflow: hidden;
+}
+
+.preview-box:not(.loaded) {
+  aspect-ratio: 880 / 212;
+}
+
+.preview-box.tall:not(.loaded) {
+  aspect-ratio: 880 / 252;
 }
 
 .preview-dark { background: #090c11; }

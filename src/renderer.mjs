@@ -140,6 +140,7 @@ const I18N = {
     levelWord: (lv) => (lv === 0 ? "无用量" : `L${lv}`),
     unitTokens: "tokens",
     unitCalls: "次请求",
+    topModelsLabel: "近 7 天",
   },
   en: {
     titles: {
@@ -166,6 +167,7 @@ const I18N = {
     levelWord: (lv) => (lv === 0 ? "No activity" : `Level ${lv}`),
     unitTokens: "tokens",
     unitCalls: "requests",
+    topModelsLabel: "7D",
   },
 };
 
@@ -243,6 +245,43 @@ function estimateTextWidth(str, fontSize) {
   return w;
 }
 
+function estimateMonoWidth(str, fontSize) {
+  let w = 0;
+  for (const ch of String(str)) {
+    const code = ch.codePointAt(0) || 0;
+    if (code >= 0x2e80 && code <= 0x9fff) {
+      w += fontSize * 1.05;
+    } else {
+      w += fontSize * 0.62;
+    }
+  }
+  return w;
+}
+
+/**
+ * Truncate raw text to fit within `maxWidth` px in monospace font.
+ * Operates on Unicode code points BEFORE XML escaping so entities/surrogates never split.
+ */
+function truncateMono(str, maxWidth, fontSize) {
+  const s = String(str ?? "");
+  if (maxWidth <= 0) return "";
+  if (estimateMonoWidth(s, fontSize) <= maxWidth) return s;
+  const ellipsis = "…";
+  const ellipsisW = fontSize * 0.62;
+  if (maxWidth <= ellipsisW) return ellipsis;
+  const limit = maxWidth - ellipsisW;
+  let w = 0;
+  let out = "";
+  for (const ch of s) {
+    const code = ch.codePointAt(0) || 0;
+    const cw = code >= 0x2e80 && code <= 0x9fff ? fontSize * 1.05 : fontSize * 0.62;
+    if (w + cw > limit) break;
+    w += cw;
+    out += ch;
+  }
+  return out + ellipsis;
+}
+
 /**
  * Exact month label selection rule from yetone/magpie plugins/usage/page.js:
  * place a label over the first Monday starting a new month when at least 3 weeks
@@ -282,6 +321,7 @@ export function renderHeatmapSvg(heatmap, opts = {}) {
   const showSummary = opts.showSummary !== false;
   const showUpdated = opts.showUpdated !== false;
   const showLegend = opts.showLegend !== false;
+  const showTopModels = Boolean(opts.showTopModels);
 
   const p = PALETTES[preset][theme];
   const tr = I18N[lang];
@@ -312,7 +352,26 @@ export function renderHeatmapSvg(heatmap, opts = {}) {
   const gridY = monthY + 8;
   const hasFooter = showUpdated || showLegend;
   const footerY = gridY + gridH + (hasFooter ? 20 : 0);
-  const cardH = Math.round(gridY + gridH + (hasFooter ? 33 : 18));
+  const topData = heatmap.topModels7d && typeof heatmap.topModels7d === "object" ? heatmap.topModels7d : null;
+  const topModels =
+    showTopModels && topData && Array.isArray(topData.models)
+      ? topData.models
+          .filter(
+            (m) =>
+              m &&
+              typeof m.model === "string" &&
+              m.model.trim() &&
+              Number.isFinite(Number(m.tokens)) &&
+              Number(m.tokens) > 0
+          )
+          .slice(0, 3)
+      : [];
+  const topDividerY = showTopModels ? (hasFooter ? footerY + 11 : gridY + gridH + 14) : 0;
+  const topRowTextY = showTopModels ? topDividerY + 20 : 0;
+  const topBarY = showTopModels ? topRowTextY + 6.5 : 0;
+  const cardH = showTopModels
+    ? Math.round(topModels.length > 0 ? topBarY + 3 + 12 : topDividerY + 32)
+    : Math.round(gridY + gridH + (hasFooter ? 33 : 18));
 
   const titleText =
     opts.title && opts.title.trim()
@@ -454,6 +513,58 @@ ${swatches}
     footerSvg = parts.join("\n");
   }
 
+  // Optional 7-day top 3 models strip (token usage only, reuses heatmap lavender-blue ramp)
+  let topModelsSvg = "";
+  if (showTopModels) {
+    const labelFont = lang === "zh" ? FONT_SANS : FONT_MONO;
+    const colsX = lang === "zh" ? 68 : effectiveGridX;
+    const colGap = 28;
+    const colW = (rightEdge - colsX - 2 * colGap) / 3;
+    const parts = [
+      `  <line x1="${padX}" y1="${fmt(topDividerY)}" x2="${rightEdge}" y2="${fmt(topDividerY)}" stroke="${p.divider}" stroke-width="1"/>`,
+      `  <text x="${padX}" y="${fmt(topRowTextY)}" font-family="${labelFont}" font-size="10" fill="${p.faint}">${escapeXml(tr.topModelsLabel)}</text>`,
+    ];
+    if (topModels.length === 0) {
+      parts.push(
+        `  <text x="${fmt(colsX)}" y="${fmt(topRowTextY)}" font-family="${FONT_SANS}" font-size="10.2" fill="${p.faint}">${escapeXml(tr.noData)}</text>`
+      );
+    } else {
+      const sumTop = topModels.reduce((sum, m) => sum + Number(m.tokens), 0);
+      const denom = Math.max(Number(topData?.totalTokens) || 0, sumTop);
+      const rankColors = [p.levels[4], p.levels[3], p.levels[2]];
+      for (let i = 0; i < topModels.length; i++) {
+        const item = topModels[i];
+        const toks = Number(item.tokens);
+        const cx = colsX + i * (colW + colGap);
+        const color = rankColors[i] || p.levels[2];
+        const valText =
+          metric === "tokens"
+            ? formatCompactNumber(toks)
+            : `${formatCompactNumber(toks)} tok`;
+        const valW = estimateMonoWidth(valText, 10.2);
+        const dotSize = 6;
+        const dotGap = 6;
+        const maxNameW = Math.max(24, colW - dotSize - dotGap - valW - 10);
+        const rawName = item.model.trim();
+        const shownName = truncateMono(rawName, maxNameW, 10.2);
+        const ratio = denom > 0 ? Math.min(1, Math.max(0, toks / denom)) : 0;
+        const fillW = ratio > 0 ? Math.min(colW, Math.max(3, ratio * colW)) : 0;
+        const pct = ratio * 100;
+        const pctStr = pct >= 0.1 ? pct.toFixed(1).replace(/\.0$/, "") : "<0.1";
+        const tip = `${rawName} · ${formatCompactNumber(toks)} ${tr.unitTokens} (${pctStr}%)`;
+        parts.push(`  <g>
+    <title>${escapeXml(tip)}</title>
+    <rect x="${fmt(cx)}" y="${fmt(topRowTextY - 6.6)}" width="${dotSize}" height="${dotSize}" rx="1.8" fill="${color}"/>
+    <text x="${fmt(cx + dotSize + dotGap)}" y="${fmt(topRowTextY)}" font-family="${FONT_MONO}" font-size="10.2" font-weight="500" fill="${p.textStrong}">${escapeXml(shownName)}</text>
+    <text x="${fmt(cx + colW)}" y="${fmt(topRowTextY)}" text-anchor="end" font-family="${FONT_MONO}" font-size="10.2" font-weight="600" fill="${p.muted}">${escapeXml(valText)}</text>
+    <rect x="${fmt(cx)}" y="${fmt(topBarY)}" width="${fmt(colW)}" height="3" rx="1.5" fill="${p.empty}"/>
+    <rect x="${fmt(cx)}" y="${fmt(topBarY)}" width="${fmt(fillW)}" height="3" rx="1.5" fill="${color}"/>
+  </g>`);
+      }
+    }
+    topModelsSvg = parts.join("\n");
+  }
+
   const ariaLabel = `${titleText} (${heatmap.from} - ${heatmap.to})`;
 
   return [
@@ -472,6 +583,7 @@ ${swatches}
     cellsLines.join("\n"),
     `  </g>`,
     footerSvg,
+    topModelsSvg,
     `</svg>`,
     "",
   ]
@@ -526,6 +638,7 @@ export function renderArtifactBundle(heatmap, cfg) {
         showSummary: cfg.showSummary,
         showUpdated: cfg.showUpdated,
         showLegend: cfg.showLegend,
+        showTopModels: Boolean(cfg.showTopModels),
       });
       files.set(`${prefix}${name}`, svg);
     }

@@ -125,6 +125,26 @@ test("scheduler coalesces concurrent preview requests and reuses disk cache acro
     assert.ok(cachedRes.svg.includes("Usage Heatmap"));
   } finally {
     s2.stop();
+  }
+
+  // Legacy v1 disk cache (without topModels7d) must be bypassed and upgraded to v2
+  const cachePath = path.join(dir, "token-heatmap", "heatmap-cache.json");
+  const curCache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+  assert.equal(curCache.v, 2);
+  delete curCache.heatmap.topModels7d;
+  curCache.v = 1;
+  fs.writeFileSync(cachePath, JSON.stringify(curCache), "utf8");
+
+  const s3 = makeSched(false);
+  try {
+    const upgraded = await s3.renderPreviewSvg({ theme: "dark", showTopModels: true });
+    assert.equal(collectCalls, 2);
+    assert.equal(upgraded.cached, false);
+    const rewritten = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    assert.equal(rewritten.v, 2);
+    assert.ok(Array.isArray(rewritten.heatmap.topModels7d.models));
+  } finally {
+    s3.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -254,7 +274,7 @@ test("server embeds initial state, persists CSRF across restarts, prevents blank
       magpieConfigDir: dir,
       stateDir: path.join(dir, "token-heatmap"),
       collectUsage: async (add) => {
-        add({ time: "2026-12-07T01:00:00Z", input: 12345, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
+        add({ time: "2026-12-07T01:00:00Z", model: "gemini-4-neon", input: 12345, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 });
         return { sourceMode: "magpie-cli", totalRows: 1, skippedRows: 0, acceptedRows: 1, cliError: null };
       },
       ghTokenFn: async () => "",
@@ -339,20 +359,40 @@ test("server embeds initial state, persists CSRF across restarts, prevents blank
     assert.equal(tokRes.status, 200);
     assert.ok(!(await tokRes.text()).includes(tokSecret));
 
-    // Preview SVG returns valid image/svg+xml
-    const svgRes = await fetch(`${base1}/api/preview?theme=dark&preset=bento&metric=tokens`);
+    // Preview SVG returns valid image/svg+xml and toggles showTopModels via query param
+    const svgRes = await fetch(`${base1}/api/preview?theme=dark&preset=bento&metric=tokens&showTopModels=0`);
     assert.equal(svgRes.status, 200);
     assert.ok(svgRes.headers.get("content-type")?.includes("image/svg+xml"));
-    assert.ok((await svgRes.text()).includes("12.3K"));
+    const svgOff = await svgRes.text();
+    assert.ok(svgOff.includes("12.3K"));
+    assert.ok(!svgOff.includes("gemini-4-neon"));
+
+    const svgOnRes = await fetch(`${base1}/api/preview?theme=dark&preset=bento&metric=tokens&showTopModels=1`);
+    assert.equal(svgOnRes.status, 200);
+    const svgOn = await svgOnRes.text();
+    assert.ok(svgOn.includes("gemini-4-neon"));
+
+    // Save showTopModels=true and confirm persistence across server restart
+    const tmSave = await fetch(`${base1}/api/config`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "null" },
+      body: JSON.stringify({ _csrf: csrf, showTopModels: true }),
+    });
+    assert.equal(tmSave.status, 200);
+    assert.equal((await tmSave.json()).config.showTopModels, true);
   } finally {
     s1.stop();
     await srv1.close();
   }
 
-  // Restart server (simulating Magpie restarting magpie-bun) -> previous CSRF token still works!
+  // Restart server (simulating Magpie restarting magpie-bun) -> previous CSRF token & showTopModels persist!
   const s2 = makeSched();
   const srv2 = await startServiceServer(s2, { port: 0, retries: 0 });
   try {
+    const html2 = await (await fetch(`http://127.0.0.1:${srv2.port}/`)).text();
+    const init2 = JSON.parse(html2.match(/id="hm-init">([\s\S]*?)<\/script>/)[1]);
+    assert.equal(init2.config.showTopModels, true);
+
     const afterRestart = await fetch(`http://127.0.0.1:${srv2.port}/api/config`, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=UTF-8", Origin: "null" },
